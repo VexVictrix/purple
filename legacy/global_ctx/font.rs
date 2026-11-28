@@ -1,5 +1,7 @@
 
-use vello::peniko::Blob;
+use std::{cell::LazyCell, sync::LazyLock};
+
+use vello_common::peniko::Blob;
 
 pub struct FontContext {
 	pub context: parley::FontContext,
@@ -22,4 +24,8 @@ impl FontContext {
 		self.fonts.push(self.context.collection.family_name(id[0].0).unwrap().to_string());
 		return self.context.collection.family_name(id[0].0).unwrap().to_string();
 	} // end fn load
+	pub fn draw_text(&mut self, text: impl Into<String>, transform: crate::prim::Affine, font_ctx: &mut FontContext, options: &crate::canvas::text::TextOptions, resources: &mut vello_gpu::Resources) -> crate::canvas::Canvas {
+		//return crate::canvas::text::draw_text(text.into(), options);
+		todo!()
+	} // end fn draw_text
 } // end impl FontContext

@@ -1,82 +1,55 @@
-use winit::dpi::PhysicalSize;
+/// A width and height. Use `Dimensions<u32>` for pixel sizes and
+/// `Dimensions<f64>` for geometry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct Dimensions<T> {
+	pub width: T,
+	pub height: T,
+}
 
-// Dimensions struct represents a 2D dimension
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Dimensions {
-	pub width: f64,
-	pub height: f64,
-} // end struct Dimensions
+impl<T> Dimensions<T> {
+	pub const fn new(width: T, height: T) -> Self {
+		Self { width, height }
+	}
 
-impl Dimensions {
-	pub fn new(width: f64, height: f64) -> Self {
-		return Self { width, height };
-	} // end fn new
-	pub fn zero() -> Self {
-		return Self { width: 0.0, height: 0.0 };
-	} // end fn zero
+	/// Convert each side with `f`, e.g. `size.map(|v| v as f64)`.
+	pub fn map<U>(self, mut f: impl FnMut(T) -> U) -> Dimensions<U> {
+		Dimensions {
+			width: f(self.width),
+			height: f(self.height),
+		}
+	}
+}
+
+impl<T: Copy + Into<f64>> Dimensions<T> {
+	pub fn to_f64(self) -> Dimensions<f64> {
+		self.map(Into::into)
+	}
+
+	pub fn area(self) -> f64 {
+		self.width.into() * self.height.into()
+	}
+}
+
+impl<T: Default + PartialEq> Dimensions<T> {
 	pub fn is_zero(&self) -> bool {
-		return self.width == 0.0 && self.height == 0.0;
-	} // end fn is_zero
-} // end impl Dimensions
+		self.width == T::default() && self.height == T::default()
+	}
+}
 
-// Conversions between types
+impl<T> From<(T, T)> for Dimensions<T> {
+	fn from((width, height): (T, T)) -> Self {
+		Self { width, height }
+	}
+}
 
-impl From<(f32, f32)> for Dimensions {
-	fn from(dim: (f32, f32)) -> Self {
-		return Dimensions { width: dim.0 as f64, height: dim.1 as f64 };
-	} // end From (f32, f32)
-} // end impl From (f32, f32) for Dimensions
+impl<T> From<[T; 2]> for Dimensions<T> {
+	fn from([width, height]: [T; 2]) -> Self {
+		Self { width, height }
+	}
+}
 
-impl From<(f64, f64)> for Dimensions {
-	fn from(dim: (f64, f64)) -> Self {
-		return Dimensions { width: dim.0, height: dim.1 };
-	} // end From (f64, f64)
-} // end impl From (f64, f64) for Dimensions
-
-impl From<(i32, i32)> for Dimensions {
-	fn from(dim: (i32, i32)) -> Self {
-		return Dimensions { width: dim.0 as f64, height: dim.1 as f64 };
-	} // end From (i32, i32)
-} // end impl From (i32, i32) for Dimensions
-
-impl From<(u32, u32)> for Dimensions {
-	fn from(dim: (u32, u32)) -> Self {
-		return Dimensions { width: dim.0 as f64, height: dim.1 as f64 };
-	} // end From (u32, u32)
-} // end impl From (u32, u32) for Dimensions
-
-impl From<(i64, i64)> for Dimensions {
-	fn from(dim: (i64, i64)) -> Self {
-		return Dimensions { width: dim.0 as f64, height: dim.1 as f64 };
-	} // end From (i64, i64)
-} // end impl From (i64, i64) for Dimensions
-
-impl From<(u64, u64)> for Dimensions {
-	fn from(dim: (u64, u64)) -> Self {
-		return Dimensions { width: dim.0 as f64, height: dim.1 as f64 };
-	} // end From (u64, u64)
-} // end impl From (u64, u64) for Dimensions
-
-impl From<(usize, usize)> for Dimensions {
-	fn from(dim: (usize, usize)) -> Self {
-		return Dimensions { width: dim.0 as f64, height: dim.1 as f64 };
-	} // end From (usize, usize)
-} // end impl From (usize, usize) for Dimensions
-
-impl From<PhysicalSize<u32>> for Dimensions {
-	fn from(size: PhysicalSize<u32>) -> Self {
-		return Dimensions { width: size.width as f64, height: size.height as f64 };
-	} // end From PhysicalSize<u32>
-} // end impl From PhysicalSize<u32> for Dimensions
-
-impl From<Dimensions> for PhysicalSize<u32> {
-	fn from(dim: Dimensions) -> Self {
-		return PhysicalSize::new(dim.width as u32, dim.height as u32);
-	} // end From Dimensions
-} // end impl From Dimensions for PhysicalSize<u32>
-
-impl From<Dimensions> for (u32, u32) {
-	fn from(dim: Dimensions) -> Self {
-		return (dim.width as u32, dim.height as u32);
-	} // end From Dimensions
-} // end impl From Dimensions for (u32, u32)
+impl<T> From<Dimensions<T>> for (T, T) {
+	fn from(dim: Dimensions<T>) -> Self {
+		(dim.width, dim.height)
+	}
+}

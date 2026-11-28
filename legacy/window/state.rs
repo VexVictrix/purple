@@ -1,5 +1,5 @@
 
-use winit::{event::{ElementState, KeyEvent, MouseButton}, keyboard::{KeyCode, PhysicalKey}};
+use winit::{dpi::LogicalSize, event::{ElementState, KeyEvent, MouseButton}, keyboard::{KeyCode, PhysicalKey}};
 use std::collections::HashMap;
 
 #[cfg(target_arch = "wasm32")]
@@ -20,7 +20,8 @@ pub struct State {
 	pub mouse_right: ButtonState,
 	pub mouse_middle: ButtonState,
 	pub exiting: bool,
-	last_time: Instant,
+	pub last_time: Instant,
+	pub resize_event: Option<LogicalSize<f64>>,
 } // end struct State
 
 impl State {
@@ -38,6 +39,7 @@ impl State {
 			mouse_middle: ButtonState::default(),
 			exiting: false,
 			last_time: Instant::now(),
+			resize_event: None,
 		} // end return
 	} // end fn new
 

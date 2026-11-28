@@ -1,4 +1,4 @@
-use vello::kurbo::{self, Shape};
+use vello_common::kurbo::{self, Shape};
 
 pub struct Rect(kurbo::Rect);
 
