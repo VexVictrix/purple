@@ -1,10 +1,12 @@
+use std::sync::{Arc, MutexGuard};
+
 use vello_gpu::kurbo::{self, Shape, Stroke};
 use vello_gpu::peniko::{self, ImageSampler};
 use vello_gpu::{ClearSettings, Image, ImageSource, RenderOptions, RenderTarget, Scene, TargetInit, TextureRegion};
 
 use super::{ImageOptions, Paint, Texture};
 use crate::Result;
-use crate::gpu::Gpu;
+use crate::gpu::{Gpu, RenderCore, SharedCore};
 use crate::prim::{Affine, Color, Dimensions};
 use crate::shader::{CustomPass, Effect};
 use crate::text::{TextLayout, TextStyle};
@@ -30,6 +32,9 @@ pub struct Canvas {
 	deps: Vec<Texture>,
 	/// Copy of the canvas used by in-place effects; made on first use.
 	scratch: Option<Texture>,
+	/// The renderer this canvas draws with (that of the thread it was made
+	/// on). Text in the scene refers to glyphs cached in it.
+	core: SharedCore,
 }
 
 impl Canvas {
@@ -43,7 +48,29 @@ impl Canvas {
 			dirty: false,
 			deps: Vec::new(),
 			scratch: None,
+			core: gpu.thread_core(),
 		})
+	}
+
+	/// Switch to the current thread's renderer, e.g. after moving the
+	/// canvas to another thread for good. Pending drawing is discarded
+	/// (its text refers to the old renderer's glyph cache); contents stay.
+	pub(crate) fn use_thread_core(&mut self) {
+		let core = self.texture.gpu().thread_core();
+		if Arc::ptr_eq(&core, &self.core) {
+			return;
+		}
+		self.core = core;
+		self.scene.reset();
+		self.deps.clear();
+		self.clear = None;
+		self.dirty = false;
+	}
+
+	fn lock_core(&self) -> MutexGuard<'_, RenderCore> {
+		// A panic while rendering leaves nothing half-written that later
+		// renders depend on, so poisoning is ignored.
+		self.core.lock().unwrap_or_else(|e| e.into_inner())
 	}
 
 	/// Change the size. Contents and pending drawing are discarded and the
@@ -151,8 +178,8 @@ impl Canvas {
 	/// Colors come from the layout's style. Returns the layout's size (before
 	/// the transform), handy for placing what comes next.
 	pub fn draw_text(&mut self, text: &TextLayout, transform: Affine) -> Dimensions<f64> {
-		let gpu = self.texture.gpu().clone();
-		let mut core = gpu.lock_render();
+		let core = self.core.clone();
+		let mut core = core.lock().unwrap_or_else(|e| e.into_inner());
 		self.scene.set_transform(transform.0);
 		self.scene.reset_paint_transform();
 		for line in text.layout.lines() {
@@ -243,19 +270,31 @@ impl Canvas {
 		if !self.dirty {
 			return Ok(());
 		}
+		self.flush_then(|_| {})
+	}
+
+	/// Flush, recording `then` into the same command buffer after the
+	/// canvas render, so both go to the GPU in one submit. `then` is
+	/// submitted even if nothing was pending.
+	pub(crate) fn flush_then(&mut self, then: impl FnOnce(&mut wgpu::CommandEncoder)) -> Result<()> {
+		let gpu = self.texture.gpu();
+		let mut encoder = gpu.device().create_command_encoder(&wgpu::CommandEncoderDescriptor {
+			label: Some("purple canvas"),
+		});
+		if !self.dirty {
+			then(&mut encoder);
+			gpu.submit([encoder.finish()]);
+			return Ok(());
+		}
 		let mut options = RenderOptions::default();
 		options.target_init = match self.clear {
 			Some(color) => TargetInit::Clear(ClearSettings::Viewport { color: color.into() }),
 			None => TargetInit::SrcOver,
 		};
-
-		let gpu = self.texture.gpu();
-		let mut encoder = gpu.device().create_command_encoder(&wgpu::CommandEncoderDescriptor {
-			label: Some("purple canvas"),
-		});
 		{
-			let mut core = gpu.lock_render();
+			let mut core = self.lock_core();
 			let core = &mut *core;
+			let bindings = gpu.read_bindings();
 			core.renderer.render(
 				&self.scene,
 				&mut core.resources,
@@ -264,9 +303,11 @@ impl Canvas {
 					view: self.texture.view(),
 					depth_view: None,
 				},
-				&core.bindings,
+				&bindings,
 				options,
 			)?;
+			drop(bindings);
+			then(&mut encoder);
 			// vello requires the encoder be submitted before the next render.
 			gpu.submit([encoder.finish()]);
 		}

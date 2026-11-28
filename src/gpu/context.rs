@@ -1,5 +1,6 @@
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
+use std::thread::ThreadId;
 
 use vello_gpu::{Renderer, Resources, TextureBindings, TextureId};
 
@@ -27,9 +28,13 @@ pub(crate) struct GpuInner {
 	pub(crate) instance: Option<(wgpu::Instance, wgpu::Adapter)>,
 	pub(crate) device: wgpu::Device,
 	pub(crate) queue: wgpu::Queue,
-	/// Rendering has to go through one renderer at a time; scenes can be
-	/// built on any thread, but `render` + `submit` happen under this lock.
-	pub(crate) render: Mutex<RenderCore>,
+	/// One vello renderer (with its glyph and image caches) per thread
+	/// that creates canvases, so windows on their own threads don't
+	/// contend over one. Entries die with the last canvas using them.
+	cores: Mutex<Vec<(ThreadId, Weak<Mutex<RenderCore>>)>>,
+	/// Every live `Texture`, so any canvas can draw any other. Read-locked
+	/// while rendering, write-locked to add or remove a texture.
+	bindings: RwLock<TextureBindings>,
 	next_texture_id: AtomicU64,
 	fonts: Fonts,
 	/// Serializes submits, presents and surface reconfiguration (see [`Gpu::submit`]).
@@ -39,13 +44,15 @@ pub(crate) struct GpuInner {
 	web_canvas: Mutex<Option<(web_sys::HtmlCanvasElement, wgpu::Surface<'static>)>>,
 }
 
+/// A vello renderer and the caches that belong to it. A canvas keeps the
+/// core it was made with: its scene refers to glyphs in that core's atlas.
 pub(crate) struct RenderCore {
 	pub(crate) renderer: Renderer,
-	/// Glyph atlas and image cache, shared by every canvas.
+	/// Glyph atlas and image cache for the canvases using this core.
 	pub(crate) resources: Resources,
-	/// Every live `Texture`, so any canvas can draw any other.
-	pub(crate) bindings: TextureBindings,
 }
+
+pub(crate) type SharedCore = Arc<Mutex<RenderCore>>;
 
 /// How [`Gpu::new_with`] picks a GPU.
 #[derive(Clone, Debug)]
@@ -189,25 +196,13 @@ impl Gpu {
 	}
 
 	fn from_parts(instance: Option<(wgpu::Instance, wgpu::Adapter)>, device: wgpu::Device, queue: wgpu::Queue) -> Self {
-		let (renderer, resources) = Renderer::new(
-			&device,
-			&queue,
-			&vello_gpu::RenderTargetConfig {
-				format: CANVAS_FORMAT,
-				width: 1,
-				height: 1,
-			},
-		);
 		Self {
 			inner: Arc::new(GpuInner {
 				instance,
 				device,
 				queue,
-				render: Mutex::new(RenderCore {
-					renderer,
-					resources,
-					bindings: TextureBindings::new(),
-				}),
+				cores: Mutex::new(Vec::new()),
+				bindings: RwLock::new(TextureBindings::new()),
 				next_texture_id: AtomicU64::new(1),
 				fonts: Fonts::new(),
 				submit: Mutex::new(()),
@@ -272,10 +267,35 @@ impl Gpu {
 		Texture::new(self, Dimensions::new(width, height), wgpu::TextureUsages::empty())
 	}
 
-	pub(crate) fn lock_render(&self) -> MutexGuard<'_, RenderCore> {
-		// A panic while rendering leaves nothing half-written that later
-		// renders depend on, so poisoning is ignored.
-		self.inner.render.lock().unwrap_or_else(|e| e.into_inner())
+	/// The render core for canvases made on the current thread, created
+	/// on first use (or again after its last canvas was dropped).
+	pub(crate) fn thread_core(&self) -> SharedCore {
+		let id = std::thread::current().id();
+		let mut cores = self.inner.cores.lock().unwrap_or_else(|e| e.into_inner());
+		if let Some(core) = cores.iter().find(|(t, _)| *t == id).and_then(|(_, c)| c.upgrade()) {
+			return core;
+		}
+		cores.retain(|(t, core)| *t != id && core.strong_count() > 0);
+		let (renderer, resources) = Renderer::new(
+			&self.inner.device,
+			&self.inner.queue,
+			&vello_gpu::RenderTargetConfig {
+				format: CANVAS_FORMAT,
+				width: 1,
+				height: 1,
+			},
+		);
+		let core = Arc::new(Mutex::new(RenderCore { renderer, resources }));
+		cores.push((id, Arc::downgrade(&core)));
+		core
+	}
+
+	pub(crate) fn read_bindings(&self) -> RwLockReadGuard<'_, TextureBindings> {
+		self.inner.bindings.read().unwrap_or_else(|e| e.into_inner())
+	}
+
+	pub(crate) fn write_bindings(&self) -> RwLockWriteGuard<'_, TextureBindings> {
+		self.inner.bindings.write().unwrap_or_else(|e| e.into_inner())
 	}
 
 	pub(crate) fn next_texture_id(&self) -> TextureId {

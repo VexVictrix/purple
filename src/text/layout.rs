@@ -118,30 +118,29 @@ pub struct TextLayout {
 
 impl TextLayout {
 	pub fn new(fonts: &Fonts, text: &str, style: &TextStyle) -> Self {
-		let mut guard = fonts.lock();
-		let inner = &mut *guard;
 		let family: Cow<'_, str> = match &style.font {
-			Some(font) => Cow::Owned(font.clone()),
-			None => Cow::Owned(inner.default_family().to_owned()),
+			Some(font) => Cow::Borrowed(font),
+			None => Cow::Owned(fonts.default_family()),
 		};
-		let mut builder = inner.layout_cx.ranged_builder(&mut inner.font_cx, text, 1.0, true);
-		builder.push_default(StyleProperty::FontFamily(FontFamily::Source(family)));
-		builder.push_default(StyleProperty::FontSize(style.size));
-		builder.push_default(StyleProperty::Brush(style.color));
-		builder.push_default(StyleProperty::FontWeight(FontWeight::new(style.weight)));
-		if style.italic {
-			builder.push_default(StyleProperty::FontStyle(FontStyle::Italic));
-		}
-		builder.push_default(StyleProperty::LineHeight(LineHeight::FontSizeRelative(
-			style.line_height,
-		)));
-		if style.letter_spacing != 0.0 {
-			builder.push_default(StyleProperty::LetterSpacing(style.letter_spacing));
-		}
-		builder.push_default(StyleProperty::Underline(style.underline));
-		builder.push_default(StyleProperty::Strikethrough(style.strikethrough));
-		let mut layout = builder.build(text);
-		drop(guard);
+		let mut layout = fonts.with_context(|font_cx, layout_cx| {
+			let mut builder = layout_cx.ranged_builder(font_cx, text, 1.0, true);
+			builder.push_default(StyleProperty::FontFamily(FontFamily::Source(family)));
+			builder.push_default(StyleProperty::FontSize(style.size));
+			builder.push_default(StyleProperty::Brush(style.color));
+			builder.push_default(StyleProperty::FontWeight(FontWeight::new(style.weight)));
+			if style.italic {
+				builder.push_default(StyleProperty::FontStyle(FontStyle::Italic));
+			}
+			builder.push_default(StyleProperty::LineHeight(LineHeight::FontSizeRelative(
+				style.line_height,
+			)));
+			if style.letter_spacing != 0.0 {
+				builder.push_default(StyleProperty::LetterSpacing(style.letter_spacing));
+			}
+			builder.push_default(StyleProperty::Underline(style.underline));
+			builder.push_default(StyleProperty::Strikethrough(style.strikethrough));
+			builder.build(text)
+		});
 
 		// Alignment is applied while breaking lines, so it must be set first.
 		layout.set_alignment(style.align, AlignmentOptions::default());

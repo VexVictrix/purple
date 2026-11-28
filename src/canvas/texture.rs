@@ -26,8 +26,9 @@ struct TextureInner {
 
 impl Drop for TextureInner {
 	fn drop(&mut self) {
-		// Never drop a Texture while holding the render lock (see Canvas::flush).
-		self.gpu.lock_render().bindings.remove(self.id);
+		// Never drop a Texture while rendering (see Canvas::flush): that
+		// holds the bindings read lock.
+		self.gpu.write_bindings().remove(self.id);
 	}
 }
 
@@ -53,7 +54,7 @@ impl Texture {
 		});
 		let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
 		let id = gpu.next_texture_id();
-		gpu.lock_render().bindings.insert(id, view.clone());
+		gpu.write_bindings().insert(id, view.clone());
 		Ok(Self {
 			inner: Arc::new(TextureInner {
 				gpu: gpu.clone(),

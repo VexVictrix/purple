@@ -60,6 +60,7 @@ impl Purple {
 			proxy: event_loop.create_proxy(),
 			started: false,
 			error: None,
+			main_core: None,
 		};
 		#[cfg(not(target_arch = "wasm32"))]
 		{
@@ -96,6 +97,10 @@ pub(crate) enum UserEvent {
 	/// A window thread ended (closed, or its handler panicked).
 	#[cfg(threaded)]
 	WindowClosed(WindowId),
+	/// Sent to ourselves from `about_to_wait`: arrives once winit has
+	/// redrawn window decorations for this round's resizes.
+	#[cfg(threaded)]
+	ReleaseResizes,
 }
 
 /// What the main thread keeps per window.
@@ -118,6 +123,11 @@ struct Runner {
 	proxy: EventLoopProxy<UserEvent>,
 	started: bool,
 	error: Option<Error>,
+	/// Keeps the event loop thread's renderer alive. Window canvases are
+	/// made here before moving to their own thread's renderer; without
+	/// this, each window would build (~10 ms) and drop a renderer here.
+	#[cfg_attr(not(threaded), allow(dead_code))]
+	main_core: Option<crate::gpu::SharedCore>,
 }
 
 impl ApplicationHandler<UserEvent> for Runner {
@@ -160,6 +170,12 @@ impl ApplicationHandler<UserEvent> for Runner {
 					worker.join();
 				}
 			}
+			#[cfg(threaded)]
+			UserEvent::ReleaseResizes => {
+				for worker in self.windows.values_mut() {
+					worker.release_resize();
+				}
+			}
 		}
 		self.after_callback(event_loop);
 	}
@@ -168,9 +184,13 @@ impl ApplicationHandler<UserEvent> for Runner {
 		#[cfg(threaded)]
 		{
 			let _ = event_loop;
-			let Some(worker) = self.windows.get(&id) else { return };
+			let Some(worker) = self.windows.get_mut(&id) else {
+				return;
+			};
 			if matches!(event, WindowEvent::RedrawRequested) {
 				worker.send(WorkerMsg::Redraw);
+			} else if let WindowEvent::Resized(size) = event {
+				worker.resize(size.width.max(1), size.height.max(1));
 			} else if let Some(event) = WinEvent::from_winit(&event) {
 				worker.send(WorkerMsg::Event(event));
 			}
@@ -187,6 +207,8 @@ impl ApplicationHandler<UserEvent> for Runner {
 				}
 				out
 			} else if let Some(event) = WinEvent::from_winit(&event) {
+				// After a resize winit sends RedrawRequested itself, once it
+				// has redrawn the window decorations to match.
 				let out = entry.handle(app, event);
 				if out.redraw && !entry.continuous {
 					entry.window.request_redraw();
@@ -202,6 +224,15 @@ impl ApplicationHandler<UserEvent> for Runner {
 		}
 	}
 
+	/// winit redraws window decorations right after this; the event sent
+	/// here arrives on the next wakeup, so it lets resized frames through.
+	#[cfg(threaded)]
+	fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
+		if self.windows.values().any(|w| w.resize_pending()) {
+			let _ = self.proxy.send_event(UserEvent::ReleaseResizes);
+		}
+	}
+
 	fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
 		self.close_all();
 	}
@@ -213,6 +244,7 @@ impl Runner {
 			Ok(gpu) => gpu,
 			Err(e) => return self.fail(event_loop, e),
 		};
+		self.main_core = Some(gpu.thread_core());
 		let mut app = AppContext::new(gpu);
 		if let Some(init) = self.init.take() {
 			init(&mut app);

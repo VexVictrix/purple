@@ -2,6 +2,9 @@
 //! applying events, running a frame and presenting it.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Condvar, Mutex};
+use std::time::Duration;
 
 use crosslog::prelude::{error, warn};
 #[cfg(not(target_arch = "wasm32"))]
@@ -35,6 +38,94 @@ pub(crate) struct WindowEntry {
 	handler: Box<dyn WindowHandler>,
 	pub(crate) continuous: bool,
 	last_frame: Instant,
+	/// Threaded mode: the size the main thread has most recently told this
+	/// window about (see [`pack_size`]), possibly still in the channel.
+	/// Frames drawn for any other size are dropped instead of presented.
+	pub(crate) latest_size: Option<Arc<AtomicU64>>,
+	/// Threaded mode: frames wait here before presenting until the main
+	/// thread has released resize number `gate_seq` (0: nothing to wait for).
+	pub(crate) present_gate: Option<Arc<PresentGate>>,
+	pub(crate) gate_seq: u64,
+	/// A swapchain image was dropped without presenting. wgpu's Vulkan
+	/// backend can't hand it back (discarding is a no-op), so the surface
+	/// must be reconfigured before acquiring again, or after two of these
+	/// every acquire blocks until wgpu's one-second timeout.
+	needs_configure: bool,
+}
+
+/// Holds a window thread's first frame after a resize until the event loop
+/// has finished handling that resize.
+///
+/// On Wayland (GNOME etc.) winit draws the window decorations itself, on
+/// the event loop thread, after the `Resized` callback returns. They are
+/// subsurfaces that update when our surface next commits, i.e. when we
+/// present. Presenting the new-size frame before winit has redrawn them
+/// shows it inside the old frame and shadow, offset when resizing from
+/// the top or left. So the main thread releases the gate on its next
+/// wakeup after `about_to_wait`, when winit has redrawn them.
+///
+/// The main thread then waits (briefly) for that frame to be presented
+/// before handling more events. Otherwise, during a drag, resizes arrive
+/// faster than the window can reconfigure and redraw, every frame is
+/// already stale when it's ready, and the window never updates.
+#[derive(Default)]
+pub(crate) struct PresentGate {
+	state: Mutex<GateState>,
+	changed: Condvar,
+}
+
+#[derive(Default)]
+struct GateState {
+	/// Frames for resizes up to this number may be presented.
+	released: u64,
+	/// The window thread has presented (or given up on) a frame for
+	/// resizes up to this number.
+	finished: u64,
+}
+
+impl PresentGate {
+	/// Never stall a window thread longer than this (e.g. a busy event loop).
+	const RELEASE_TIMEOUT: Duration = Duration::from_millis(50);
+	/// Never stall the event loop longer than this (e.g. a hidden window).
+	#[cfg_attr(not(threaded), allow(dead_code))]
+	const FINISH_TIMEOUT: Duration = Duration::from_millis(50);
+
+	fn state(&self) -> std::sync::MutexGuard<'_, GateState> {
+		self.state.lock().unwrap_or_else(|e| e.into_inner())
+	}
+
+	/// Main thread: let frames for resizes up to `seq` through, then wait
+	/// until one has been presented.
+	#[cfg_attr(not(threaded), allow(dead_code))]
+	pub(crate) fn release_and_wait(&self, seq: u64) {
+		let mut state = self.state();
+		state.released = state.released.max(seq);
+		self.changed.notify_all();
+		let (state, _) = self
+			.changed
+			.wait_timeout_while(state, Self::FINISH_TIMEOUT, |s| s.finished < seq)
+			.unwrap_or_else(|e| e.into_inner());
+		drop(state);
+	}
+
+	fn wait_released(&self, seq: u64) {
+		let state = self.state();
+		let (state, _) = self
+			.changed
+			.wait_timeout_while(state, Self::RELEASE_TIMEOUT, |s| s.released < seq)
+			.unwrap_or_else(|e| e.into_inner());
+		drop(state);
+	}
+
+	fn finish(&self, seq: u64) {
+		let mut state = self.state();
+		state.finished = state.finished.max(seq);
+		self.changed.notify_all();
+	}
+}
+
+pub(crate) fn pack_size(width: u32, height: u32) -> u64 {
+	(width as u64) << 32 | height as u64
 }
 
 /// A window event reduced to plain data, so it can be sent to a window's thread.
@@ -78,6 +169,9 @@ pub(crate) struct Outcome {
 	/// A frame reached the screen (false when the surface was occluded,
 	/// timed out or had to be reconfigured).
 	pub(crate) presented: bool,
+	/// The frame was dropped because a resize is on its way: draw again
+	/// right away instead of backing off.
+	pub(crate) stale: bool,
 }
 
 impl WindowEntry {
@@ -163,7 +257,9 @@ impl WindowEntry {
 			} else {
 				wgpu::PresentMode::AutoNoVsync
 			},
-			desired_maximum_frame_latency: 2,
+			// One frame in flight: a resized frame isn't queued behind an
+			// old-size one, and input shows up a frame sooner.
+			desired_maximum_frame_latency: 1,
 			alpha_mode,
 			color_space: wgpu::SurfaceColorSpace::Auto,
 			view_formats: if view_format == format {
@@ -191,7 +287,24 @@ impl WindowEntry {
 			handler,
 			continuous: config.continuous,
 			last_frame: Instant::now(),
+			latest_size: None,
+			present_gate: None,
+			gate_seq: 0,
+			needs_configure: false,
 		})
+	}
+
+	#[cfg_attr(not(threaded), allow(dead_code))]
+	pub(crate) fn surface_size(&self) -> (u32, u32) {
+		(self.surface_config.width, self.surface_config.height)
+	}
+
+	/// Move rendering onto the current thread's renderer. The canvas is
+	/// made on the event loop thread; a window thread calls this once it
+	/// takes the window over, so windows don't share a renderer.
+	#[cfg_attr(not(threaded), allow(dead_code))]
+	pub(crate) fn use_thread_renderer(&mut self) {
+		self.canvas.use_thread_core();
 	}
 
 	/// Apply one event: update input, resize, or ask the handler about closing.
@@ -202,10 +315,17 @@ impl WindowEntry {
 		};
 		match event {
 			WinEvent::Resized(width, height) => {
+				// Wayland sends same-size configures (focus changes etc.), and
+				// reconfiguring waits for the GPU to go idle, stalling every window.
+				if (width, height) == (self.surface_config.width, self.surface_config.height) {
+					out.redraw = false;
+					return out;
+				}
 				let device = app.gpu().device();
 				self.surface_config.width = width;
 				self.surface_config.height = height;
 				app.gpu().configure_surface(&self.surface, &self.surface_config);
+				self.needs_configure = false;
 				if let Err(e) = self.canvas.resize(width, height) {
 					error!("purple: could not resize window canvas: {e}");
 				}
@@ -241,7 +361,11 @@ impl WindowEntry {
 		let mut out = Outcome::default();
 		self.with_context(app, delta, &mut out.close, |handler, ctx| handler.frame(ctx));
 		self.input.end_frame();
-		out.presented = self.present(app.gpu());
+		match self.present(app.gpu()) {
+			Presented::Yes => out.presented = true,
+			Presented::Stale => out.stale = true,
+			Presented::No => {}
+		}
 		out
 	}
 
@@ -264,36 +388,93 @@ impl WindowEntry {
 	}
 
 	/// Flush the canvas and copy it onto the surface.
-	fn present(&mut self, gpu: &Gpu) -> bool {
-		if let Err(e) = self.canvas.flush() {
-			error!("purple: rendering failed: {e}");
+	/// Tell the main thread the frame for the last resize is done with
+	/// (presented, or not presentable right now).
+	pub(crate) fn finish_gate(&mut self) {
+		if let Some(gate) = &self.present_gate
+			&& self.gate_seq != 0
+		{
+			gate.finish(std::mem::take(&mut self.gate_seq));
 		}
+	}
+
+	/// Whether the main thread has told us about a size other than the
+	/// surface's, i.e. a resize is still on its way through the channel.
+	fn resize_pending(&self) -> bool {
+		self.latest_size.as_ref().is_some_and(|latest| {
+			latest.load(Ordering::Acquire) != pack_size(self.surface_config.width, self.surface_config.height)
+		})
+	}
+
+	fn present(&mut self, gpu: &Gpu) -> Presented {
+		// Don't wait for an image just to throw it away. The pending drawing
+		// stays in the canvas (or is discarded by the resize).
+		if self.resize_pending() {
+			return Presented::Stale;
+		}
+		if std::mem::take(&mut self.needs_configure) {
+			gpu.configure_surface(&self.surface, &self.surface_config);
+		}
+		// Acquire first so the canvas render and the copy onto the surface
+		// share one command buffer and one submit (each submit takes the
+		// queue lock every window thread contends on).
 		let frame = match self.surface.get_current_texture() {
 			wgpu::CurrentSurfaceTexture::Success(frame) | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
-			wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
-				gpu.configure_surface(&self.surface, &self.surface_config);
-				self.window.request_redraw();
-				return false;
-			}
-			wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => return false,
-			wgpu::CurrentSurfaceTexture::Validation => {
-				warn!("purple: surface validation error; skipping frame");
-				return false;
+			other => {
+				// Nothing to show on, but keep the canvas up to date.
+				if let Err(e) = self.canvas.flush() {
+					error!("purple: rendering failed: {e}");
+				}
+				match other {
+					wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+						gpu.configure_surface(&self.surface, &self.surface_config);
+						self.window.request_redraw();
+					}
+					wgpu::CurrentSurfaceTexture::Validation => {
+						warn!("purple: surface validation error; skipping frame");
+					}
+					_ => {}
+				}
+				self.finish_gate();
+				return Presented::No;
 			}
 		};
+		// Acquiring usually blocks until vsync, and the window may have been
+		// resized meanwhile. Presenting this old-size frame would show it
+		// stretched into the new window size for a frame (alternating with
+		// correct frames throughout a live resize), so drop it, and
+		// reconfigure before the next acquire to get the image back (even if
+		// the resize turns out to be back to this size).
+		if self.resize_pending() {
+			drop(frame);
+			self.needs_configure = true;
+			return Presented::Stale;
+		}
 		let view = frame.texture.create_view(&wgpu::TextureViewDescriptor {
 			format: Some(self.view_format),
 			..Default::default()
 		});
-		let mut encoder = gpu.device().create_command_encoder(&wgpu::CommandEncoderDescriptor {
-			label: Some("purple present"),
-		});
-		self.presenter.draw(&mut encoder, &view, &self.present_source);
-		gpu.submit([encoder.finish()]);
+		let (presenter, source) = (&self.presenter, &self.present_source);
+		if let Err(e) = self.canvas.flush_then(|encoder| presenter.draw(encoder, &view, source)) {
+			error!("purple: rendering failed: {e}");
+		}
+		if let Some(gate) = &self.present_gate
+			&& self.gate_seq != 0
+		{
+			gate.wait_released(self.gate_seq);
+		}
 		self.window.pre_present_notify();
 		gpu.present(frame);
-		true
+		self.finish_gate();
+		Presented::Yes
 	}
+}
+
+enum Presented {
+	Yes,
+	No,
+	/// Dropped: drawn for a size the window no longer has.
+	Stale,
 }
 
 fn window_attributes(
