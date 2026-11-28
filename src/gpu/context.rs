@@ -5,6 +5,7 @@ use vello_gpu::{Renderer, Resources, TextureBindings, TextureId};
 
 use crate::canvas::{Canvas, Texture};
 use crate::prim::Dimensions;
+use crate::text::Fonts;
 use crate::{Error, Result};
 
 /// Every canvas and texture purple creates uses this format, so a single
@@ -30,6 +31,7 @@ pub(crate) struct GpuInner {
 	/// built on any thread, but `render` + `submit` happen under this lock.
 	pub(crate) render: Mutex<RenderCore>,
 	next_texture_id: AtomicU64,
+	fonts: Fonts,
 }
 
 pub(crate) struct RenderCore {
@@ -115,8 +117,14 @@ impl Gpu {
 					bindings: TextureBindings::new(),
 				}),
 				next_texture_id: AtomicU64::new(1),
+				fonts: Fonts::new(),
 			}),
 		}
+	}
+
+	/// The shared font collection.
+	pub fn fonts(&self) -> &Fonts {
+		&self.inner.fonts
 	}
 
 	/// The wgpu device, for custom pipelines and shaders.

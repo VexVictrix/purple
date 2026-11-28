@@ -28,6 +28,7 @@ struct Shapes {
 	pos: Point,
 	vel: Vec2,
 	frames: u64,
+	title: Option<TextLayout>,
 }
 
 impl Shapes {
@@ -36,6 +37,7 @@ impl Shapes {
 			pos: Point::new(200, 150),
 			vel: Vec2::new(240, 180),
 			frames: 0,
+			title: None,
 		}
 	}
 }
@@ -74,6 +76,13 @@ impl WindowHandler for Shapes {
 			}
 		}
 
+		// The title never changes, so shape it once and keep the layout.
+		let fonts = ctx.gpu().fonts().clone();
+		let title = self
+			.title
+			.get_or_insert_with(|| TextLayout::new(&fonts, "purple", &TextStyle::new(30.0, Color::WHITE).bold()));
+		let fps = format!("{:.0} fps · {}x{}", ctx.fps(), ctx.size().width, ctx.size().height);
+
 		let canvas = ctx.canvas();
 		let id = Affine::IDENTITY;
 		canvas.clear(Color::rgb(24, 16, 36));
@@ -100,6 +109,13 @@ impl WindowHandler for Shapes {
 			id,
 		);
 		canvas.fill(&circle(self.pos.x, self.pos.y, radius), Color::rgb(255, 80, 140), id);
+		canvas.draw_text(title, id.translate(36, 30));
+		// Changes every frame, so the one-shot `text` call is fine here.
+		canvas.text(
+			&fps,
+			&TextStyle::new(14.0, Color::rgb(220, 205, 245)),
+			id.translate(36, 76),
+		);
 	}
 }
 

@@ -16,6 +16,7 @@ mod error;
 pub mod gpu;
 pub mod prim;
 pub mod shapes;
+pub mod text;
 #[cfg(feature = "window")]
 pub mod window;
 
@@ -26,6 +27,7 @@ pub mod prelude {
 	pub use crate::gpu::Gpu;
 	pub use crate::prim::*;
 	pub use crate::shapes::*;
+	pub use crate::text::*;
 	#[cfg(feature = "window")]
 	pub use crate::window::*;
 	pub use crate::{Error, Result};

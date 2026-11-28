@@ -65,8 +65,8 @@ impl PixelBuffer {
 		let rgba = image::load_from_memory(bytes)?.into_rgba8();
 		let (width, height) = rgba.dimensions();
 		let mut data = rgba.into_raw();
-		for px in data.chunks_exact_mut(4) {
-			px.copy_from_slice(&Color::new(px[0], px[1], px[2], px[3]).premultiplied());
+		for px in data.as_chunks_mut::<4>().0 {
+			*px = Color::from(*px).premultiplied();
 		}
 		Self::from_vec(width, height, data)
 	}

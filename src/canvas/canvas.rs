@@ -6,6 +6,8 @@ use super::{ImageOptions, Paint, Texture};
 use crate::Result;
 use crate::gpu::Gpu;
 use crate::prim::{Affine, Color, Dimensions};
+use crate::text::{TextLayout, TextStyle};
+use parley::PositionedLayoutItem;
 
 /// Curve flattening tolerance, in pixels.
 const TOLERANCE: f64 = 0.1;
@@ -138,6 +140,76 @@ impl Canvas {
 		source.flush()?;
 		self.draw_texture(&source.texture, transform);
 		Ok(())
+	}
+
+	/// Draw a text layout with its top-left corner at the transform's origin.
+	/// Colors come from the layout's style.
+	pub fn draw_text(&mut self, text: &TextLayout, transform: Affine) {
+		let gpu = self.texture.gpu().clone();
+		let mut core = gpu.lock_render();
+		self.scene.set_transform(transform.0);
+		self.scene.reset_paint_transform();
+		for line in text.layout.lines() {
+			for item in line.items() {
+				let PositionedLayoutItem::GlyphRun(glyph_run) = item else {
+					continue;
+				};
+				let style = glyph_run.style();
+				let run = glyph_run.run();
+				self.scene.set_paint(peniko::Color::from(style.brush));
+				// Variable-font axis positions (empty for static fonts).
+				let coords: Vec<i16> = run.normalized_coords().iter().map(|c| c.to_bits()).collect();
+				let mut builder = self
+					.scene
+					.glyph_run(&mut core.resources, run.font())
+					.font_size(run.font_size())
+					.normalized_coords(&coords)
+					.hint(true);
+				if run.synthesis().embolden() {
+					// Synthetic bold for fonts without a bold face (e.g. the
+					// bundled Inter Regular): grow outlines ~1/48 em per side.
+					let amount = run.font_size() as f64 / 48.0;
+					builder = builder.font_embolden(glifo::FontEmbolden::new(kurbo::Diagonal2::new(amount, amount)));
+				}
+				if let Some(degrees) = run.synthesis().skew() {
+					// Synthetic italic for fonts without an italic face.
+					builder = builder.glyph_transform(kurbo::Affine::skew((-degrees as f64).to_radians().tan(), 0.0));
+				}
+				let glyphs = glyph_run.positioned_glyphs().map(|g| glifo::Glyph {
+					id: g.id,
+					x: g.x,
+					y: g.y,
+				});
+				// Glyphs a font can't draw are skipped; the rest still render.
+				let _ = builder.fill_glyphs(glyphs);
+
+				let metrics = run.font_metrics();
+				for (decoration, default_offset, default_size) in [
+					(&style.underline, metrics.underline_offset, metrics.underline_size),
+					(
+						&style.strikethrough,
+						metrics.strikethrough_offset,
+						metrics.strikethrough_size,
+					),
+				] {
+					let Some(decoration) = decoration else { continue };
+					let size = decoration.size.unwrap_or(default_size) as f64;
+					let y = (glyph_run.baseline() - decoration.offset.unwrap_or(default_offset)) as f64;
+					let x = glyph_run.offset() as f64;
+					self.scene.set_paint(peniko::Color::from(decoration.brush));
+					self.scene
+						.fill_rect(&kurbo::Rect::new(x, y, x + glyph_run.advance() as f64, y + size));
+				}
+			}
+		}
+		self.dirty = true;
+	}
+
+	/// Lay out and draw `text` in one go. Convenient, but it re-shapes the
+	/// text every call; keep a [`TextLayout`] for text drawn every frame.
+	pub fn text(&mut self, text: &str, style: &TextStyle, transform: Affine) {
+		let layout = TextLayout::new(self.texture.gpu().fonts(), text, style);
+		self.draw_text(&layout, transform);
 	}
 
 	/// Clip everything drawn until the matching [`Canvas::pop`] to `shape`.

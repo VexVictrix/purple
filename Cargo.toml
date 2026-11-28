@@ -5,9 +5,12 @@ edition = "2024"
 license = "MIT OR Apache-2.0"
 
 [features]
-default = ["window"]
+default = ["window", "default-font"]
 # Windowing through winit.
 window = ["dep:winit"]
+# Bundle Inter Regular (OFL, ~300 KB) as the default font, so text looks
+# the same everywhere, including the web (which has no system fonts).
+default-font = []
 # Decode PNG/JPEG/etc. into a PixelBuffer.
 image = ["dep:image"]
 
@@ -19,9 +22,8 @@ futures-channel = "0.3"
 thiserror = "2"
 winit = { version = "0.30", optional = true }
 image = { version = "0.25", default-features = false, features = ["default-formats"], optional = true }
-# Text (step 3):
-# parley = { version = "0.13", default-features = false, features = ["std"] }
-# glifo = "0.5.0"
+parley = "0.13"
+glifo = "0.5.0"
 # Gamepads (with windowing):
 # gilrs = "0.11"
 
@@ -35,3 +37,7 @@ pollster = "0.4"
 web-sys = "0.3.107"
 wasm-bindgen-futures = "0.4.80"
 web-time = "1.1.0"
+
+[[example]]
+name = "headless"
+required-features = ["image"]
