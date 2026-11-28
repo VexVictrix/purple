@@ -17,3 +17,17 @@ fn fs_main(@builtin(position) position: vec4f) -> @location(0) vec4f {
 	let texel = clamp(vec2i(position.xy), vec2i(0), size - vec2i(1));
 	return textureLoad(source, texel, 0);
 }
+
+// For sRGB surfaces that can't be given a non-sRGB view (WebGL2): decode
+// to linear here so the hardware's sRGB encode restores the canvas values.
+fn srgb_to_linear(c: vec3f) -> vec3f {
+	return select(pow((c + 0.055) / 1.055, vec3f(2.4)), c / 12.92, c <= vec3f(0.04045));
+}
+
+@fragment
+fn fs_main_srgb(@builtin(position) position: vec4f) -> @location(0) vec4f {
+	let size = vec2i(textureDimensions(source));
+	let texel = clamp(vec2i(position.xy), vec2i(0), size - vec2i(1));
+	let c = textureLoad(source, texel, 0);
+	return vec4f(srgb_to_linear(c.rgb), c.a);
+}

@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+<head>
+	<meta charset="utf-8">
+	<meta name="viewport" content="width=device-width, initial-scale=1">
+	<title>purple on the web</title>
+	<style>
+		:root { color-scheme: dark; }
+		body { margin: 0; padding: 24px; background: #120c1c; color: #e8ddf7; font: 15px/1.5 system-ui, sans-serif; }
+		h1 { margin: 0 0 4px; font-size: 22px; }
+		p { margin: 0 0 16px; color: #b9a8d6; }
+		a { color: #c79bff; }
+		.canvases { display: flex; flex-wrap: wrap; gap: 16px; align-items: flex-start; }
+		canvas { display: block; max-width: 100%; border-radius: 10px; outline: none; }
+	</style>
+</head>
+<body>
+	<h1>purple on the web</h1>
+	<p>
+		Uses WebGPU when the browser supports it, WebGL2 otherwise.
+		<a href="?webgl">Force WebGL2</a> · <a href="?">Default</a>.
+		Move the mouse over the first canvas, click it, press G for greyscale.
+	</p>
+	<div class="canvases">
+		<canvas id="main"></canvas>
+		<canvas id="second"></canvas>
+	</div>
+	<script type="module">
+		import init from "./pkg/purple_web_example.js";
+		init();
+	</script>
+</body>
+</html>

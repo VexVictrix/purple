@@ -1,4 +1,4 @@
 pub mod context;
 pub(crate) mod readback;
 
-pub use context::{CANVAS_FORMAT, Gpu};
+pub use context::{CANVAS_FORMAT, Gpu, GpuOptions};

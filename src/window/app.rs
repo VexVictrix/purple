@@ -14,7 +14,7 @@ use super::entry::{WinEvent, WindowEntry};
 use super::present::Presenter;
 #[cfg(threaded)]
 use super::worker::{WorkerHandle, WorkerMsg};
-use crate::gpu::Gpu;
+use crate::gpu::{Gpu, GpuOptions};
 use crate::{Error, Result};
 
 /// Entry point for windowed apps.
@@ -42,11 +42,17 @@ impl Purple {
 	/// On native this returns when the app exits. On the web it returns
 	/// immediately and the browser drives the app.
 	pub fn run(init: impl FnOnce(&mut AppContext) + 'static) -> Result<()> {
+		Self::run_with(GpuOptions::default(), init)
+	}
+
+	/// [`Purple::run`] with GPU options, e.g. `GpuOptions::default().force_webgl()`.
+	pub fn run_with(options: GpuOptions, init: impl FnOnce(&mut AppContext) + 'static) -> Result<()> {
 		let event_loop = EventLoop::<UserEvent>::with_user_event()
 			.build()
 			.map_err(|e| Error::EventLoop(e.to_string()))?;
 		event_loop.set_control_flow(ControlFlow::Wait);
 		let runner = Runner {
+			gpu_options: Some(options),
 			init: Some(Box::new(init)),
 			app: None,
 			windows: HashMap::new(),
@@ -101,6 +107,7 @@ type Slot = WindowEntry;
 type InitFn = Box<dyn FnOnce(&mut AppContext)>;
 
 struct Runner {
+	gpu_options: Option<GpuOptions>,
 	init: Option<InitFn>,
 	/// `None` until the GPU is ready.
 	app: Option<AppContext>,
@@ -119,14 +126,15 @@ impl ApplicationHandler<UserEvent> for Runner {
 			return;
 		}
 		self.started = true;
+		let options = self.gpu_options.take().unwrap_or_default();
 		#[cfg(not(target_arch = "wasm32"))]
-		self.gpu_ready(event_loop, Gpu::new_blocking());
+		self.gpu_ready(event_loop, pollster::block_on(Gpu::new_with(options)));
 		#[cfg(target_arch = "wasm32")]
 		{
 			let _ = event_loop;
 			let proxy = self.proxy.clone();
 			wasm_bindgen_futures::spawn_local(async move {
-				let _ = proxy.send_event(UserEvent::GpuReady(Gpu::new().await));
+				let _ = proxy.send_event(UserEvent::GpuReady(Gpu::new_with(options).await));
 			});
 		}
 	}
@@ -227,9 +235,15 @@ impl Runner {
 					.or_insert_with(|| Arc::new(Presenter::new(gpu.device(), format)))
 					.clone()
 			};
+			// A window that can't open is reported, not fatal; the app still
+			// exits below if it leaves no window open.
 			let entry = match WindowEntry::open(event_loop, &gpu, &mut presenter_for, request) {
 				Ok(entry) => entry,
-				Err(e) => return self.fail(event_loop, e),
+				Err(e) => {
+					error!("purple: {e}");
+					self.error.get_or_insert(e);
+					continue;
+				}
 			};
 			let id = entry.window.id();
 			#[cfg(threaded)]

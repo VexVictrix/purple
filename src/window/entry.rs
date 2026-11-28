@@ -91,21 +91,61 @@ impl WindowEntry {
 		let (instance, adapter) = gpu.inner.instance.as_ref().ok_or_else(|| {
 			Error::Window("this Gpu was made with Gpu::from_wgpu and has no instance to create surfaces with".into())
 		})?;
+		// WebGL2: the GPU was set up on its own canvas; the first window
+		// takes it over, and there can't be a second.
+		#[cfg(target_arch = "wasm32")]
+		let adopted = gpu.take_web_canvas();
+		#[cfg(target_arch = "wasm32")]
+		if adopted.is_none() && gpu.single_canvas() {
+			return Err(Error::Window(format!(
+				"can't open \"{}\": WebGL2 can only show one window (browsers with WebGPU can show more)",
+				config.title
+			)));
+		}
+		#[cfg(target_arch = "wasm32")]
+		let (adopted_canvas, adopted_surface) = match adopted {
+			Some((canvas, surface)) => (Some(canvas), Some(surface)),
+			None => (None, None),
+		};
+		#[cfg(not(target_arch = "wasm32"))]
+		let adopted_surface: Option<wgpu::Surface<'static>> = None;
+
+		#[cfg(target_arch = "wasm32")]
+		let attributes = window_attributes(&config, adopted_canvas)?;
+		#[cfg(not(target_arch = "wasm32"))]
+		let attributes = window_attributes(&config)?;
 		let window = Arc::new(
 			event_loop
-				.create_window(window_attributes(&config)?)
+				.create_window(attributes)
 				.map_err(|e| Error::Window(e.to_string()))?,
 		);
-		let surface = instance
-			.create_surface(window.clone())
-			.map_err(|e| Error::Window(e.to_string()))?;
+		let surface = match adopted_surface {
+			Some(surface) => surface,
+			None => instance
+				.create_surface(window.clone())
+				.map_err(|e| Error::Window(e.to_string()))?,
+		};
 
 		let caps = surface.get_capabilities(adapter);
-		let format = *caps
+		// Canvases hold sRGB-encoded values, so a non-sRGB surface shows them
+		// as-is. Prefer one; else view an sRGB surface as non-sRGB; else (WebGL2
+		// can't do views) present to it directly and decode in the shader.
+		let format = caps
 			.formats
-			.first()
+			.iter()
+			.copied()
+			.find(|f| !f.is_srgb())
+			.or_else(|| caps.formats.first().copied())
 			.ok_or_else(|| Error::Window("the GPU adapter can't present to this window".into()))?;
-		let view_format = format.remove_srgb_suffix();
+		let views_supported = adapter
+			.get_downlevel_capabilities()
+			.flags
+			.contains(wgpu::DownlevelFlags::SURFACE_VIEW_FORMATS);
+		let view_format = if views_supported {
+			format.remove_srgb_suffix()
+		} else {
+			format
+		};
 		let alpha_mode = if caps.alpha_modes.contains(&wgpu::CompositeAlphaMode::Opaque) {
 			wgpu::CompositeAlphaMode::Opaque
 		} else {
@@ -256,7 +296,10 @@ impl WindowEntry {
 	}
 }
 
-fn window_attributes(config: &WindowConfig) -> Result<winit::window::WindowAttributes> {
+fn window_attributes(
+	config: &WindowConfig,
+	#[cfg(target_arch = "wasm32")] adopted: Option<web_sys::HtmlCanvasElement>,
+) -> Result<winit::window::WindowAttributes> {
 	let mut attrs = Window::default_attributes()
 		.with_title(config.title.as_str())
 		.with_inner_size(PhysicalSize::new(config.size.width, config.size.height))
@@ -268,19 +311,62 @@ fn window_attributes(config: &WindowConfig) -> Result<winit::window::WindowAttri
 	}
 	#[cfg(target_arch = "wasm32")]
 	{
-		use web_sys::wasm_bindgen::JsCast;
-		use winit::platform::web::WindowAttributesExtWebSys;
-		attrs = match &config.canvas_id {
-			Some(id) => {
-				let canvas = web_sys::window()
-					.and_then(|w| w.document())
-					.and_then(|d| d.get_element_by_id(id))
-					.and_then(|e| e.dyn_into::<web_sys::HtmlCanvasElement>().ok())
-					.ok_or_else(|| Error::Window(format!("no <canvas id=\"{id}\"> in the page")))?;
-				attrs.with_canvas(Some(canvas))
-			}
-			None => attrs.with_append(true),
-		};
+		attrs = web::place_canvas(attrs, config.canvas_id.as_deref(), adopted)?;
 	}
 	Ok(attrs)
+}
+
+#[cfg(target_arch = "wasm32")]
+mod web {
+	use web_sys::wasm_bindgen::JsCast;
+	use winit::platform::web::WindowAttributesExtWebSys;
+	use winit::window::WindowAttributes;
+
+	use crate::{Error, Result};
+
+	/// Decide which `<canvas>` a window uses and make sure it's in the page.
+	pub(super) fn place_canvas(
+		attrs: WindowAttributes,
+		canvas_id: Option<&str>,
+		adopted: Option<web_sys::HtmlCanvasElement>,
+	) -> Result<WindowAttributes> {
+		let document = web_sys::window()
+			.and_then(|w| w.document())
+			.ok_or_else(|| Error::Window("no document".into()))?;
+		let named = match canvas_id {
+			Some(id) => Some(
+				document
+					.get_element_by_id(id)
+					.ok_or_else(|| Error::Window(format!("no element with id=\"{id}\" in the page")))?,
+			),
+			None => None,
+		};
+		let to_js = |e: web_sys::wasm_bindgen::JsValue| Error::Window(format!("{e:?}"));
+		Ok(match (adopted, named) {
+			// WebGL2 canvas in place of the user's element, keeping its id, class and style.
+			(Some(canvas), Some(element)) => {
+				for name in ["id", "class", "style", "width", "height"] {
+					if let Some(value) = element.get_attribute(name) {
+						canvas.set_attribute(name, &value).map_err(to_js)?;
+					}
+				}
+				if let Some(parent) = element.parent_node() {
+					parent.replace_child(&canvas, &element).map_err(to_js)?;
+				}
+				attrs.with_canvas(Some(canvas))
+			}
+			(Some(canvas), None) => {
+				let body = document.body().ok_or_else(|| Error::Window("no <body>".into()))?;
+				body.append_child(&canvas).map_err(to_js)?;
+				attrs.with_canvas(Some(canvas))
+			}
+			(None, Some(element)) => {
+				let canvas = element.dyn_into::<web_sys::HtmlCanvasElement>().map_err(|_| {
+					Error::Window(format!("element id=\"{}\" is not a <canvas>", canvas_id.unwrap_or("")))
+				})?;
+				attrs.with_canvas(Some(canvas))
+			}
+			(None, None) => attrs.with_append(true),
+		})
+	}
 }

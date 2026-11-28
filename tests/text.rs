@@ -143,3 +143,28 @@ fn bold_draws_heavier_than_regular() {
 	let bold = draw(TextStyle::new(32.0, Color::BLACK).bold());
 	assert!(bold as f64 > regular as f64 * 1.15, "regular {regular}, bold {bold}");
 }
+
+#[test]
+fn drawing_text_returns_its_size() {
+	let gpu = gpu();
+	let mut canvas = gpu.create_canvas(200, 100).unwrap();
+	let style = TextStyle::new(24.0, Color::BLACK).with_max_width(120.0);
+	let text = "wraps onto more than one line";
+	let layout = TextLayout::new(gpu.fonts(), text, &style);
+	assert_eq!(canvas.draw_text(&layout, Affine::IDENTITY), layout.size());
+	let size = canvas.text(text, &style, Affine::IDENTITY.translate(5, 5));
+	assert_eq!(size, layout.size());
+	assert!(size.width <= 120.5 && size.height > 24.0 * 1.2 * 1.5, "{size:?}");
+}
+
+#[test]
+fn point_and_vec2_arithmetic() {
+	let a = Point::new(1, 2);
+	let b = Point::new(4, 6);
+	assert_eq!(b - a, Vec2::new(3, 4));
+	assert_eq!(a.distance(b), 5.0);
+	assert_eq!(a + Vec2::new(3, 4) * 1.0, b);
+	assert_eq!(a.lerp(b, 0.5), Point::new(2.5, 4.0));
+	assert_eq!(Vec2::new(3, 4).normalized().length(), 1.0);
+	assert_eq!(Vec2::ZERO.normalized(), Vec2::ZERO);
+}

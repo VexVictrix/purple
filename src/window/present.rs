@@ -49,7 +49,8 @@ impl Presenter {
 			multisample: wgpu::MultisampleState::default(),
 			fragment: Some(wgpu::FragmentState {
 				module: &module,
-				entry_point: Some("fs_main"),
+				// sRGB targets decode first, so the hardware encode is undone.
+				entry_point: Some(if format.is_srgb() { "fs_main_srgb" } else { "fs_main" }),
 				compilation_options: Default::default(),
 				targets: &[Some(wgpu::ColorTargetState {
 					format,

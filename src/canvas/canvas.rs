@@ -148,8 +148,9 @@ impl Canvas {
 	}
 
 	/// Draw a text layout with its top-left corner at the transform's origin.
-	/// Colors come from the layout's style.
-	pub fn draw_text(&mut self, text: &TextLayout, transform: Affine) {
+	/// Colors come from the layout's style. Returns the layout's size (before
+	/// the transform), handy for placing what comes next.
+	pub fn draw_text(&mut self, text: &TextLayout, transform: Affine) -> Dimensions<f64> {
 		let gpu = self.texture.gpu().clone();
 		let mut core = gpu.lock_render();
 		self.scene.set_transform(transform.0);
@@ -208,13 +209,15 @@ impl Canvas {
 			}
 		}
 		self.dirty = true;
+		text.size()
 	}
 
 	/// Lay out and draw `text` in one go. Convenient, but it re-shapes the
 	/// text every call; keep a [`TextLayout`] for text drawn every frame.
-	pub fn text(&mut self, text: &str, style: &TextStyle, transform: Affine) {
+	/// Returns the text's size, like [`Canvas::draw_text`].
+	pub fn text(&mut self, text: &str, style: &TextStyle, transform: Affine) -> Dimensions<f64> {
 		let layout = TextLayout::new(self.texture.gpu().fonts(), text, style);
-		self.draw_text(&layout, transform);
+		self.draw_text(&layout, transform)
 	}
 
 	/// Clip everything drawn until the matching [`Canvas::pop`] to `shape`.

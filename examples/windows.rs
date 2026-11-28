@@ -63,8 +63,7 @@ impl WindowHandler for Shapes {
 		match (ctx.input().mouse_button(MouseButton::Left).down, ctx.input().mouse()) {
 			(true, Some(mouse)) => self.pos = mouse,
 			_ => {
-				self.pos.x += self.vel.x * dt;
-				self.pos.y += self.vel.y * dt;
+				self.pos += self.vel * dt;
 				if self.pos.x < radius || self.pos.x > size.width - radius {
 					self.vel.x = -self.vel.x;
 				}

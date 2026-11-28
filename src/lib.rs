@@ -27,7 +27,7 @@ pub use error::{Error, Result};
 
 pub mod prelude {
 	pub use crate::canvas::*;
-	pub use crate::gpu::Gpu;
+	pub use crate::gpu::{Gpu, GpuOptions};
 	pub use crate::prim::*;
 	pub use crate::shader::{CustomPass, Effect, Filter as EffectFilter};
 	pub use crate::shapes::*;
