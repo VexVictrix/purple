@@ -20,6 +20,10 @@ pub enum Error {
 	InvalidPixelData { expected: usize, actual: usize },
 	#[error("render failed: {0}")]
 	Render(#[from] vello_gpu::RenderError),
+	#[error("window error: {0}")]
+	Window(String),
+	#[error("event loop error: {0}")]
+	EventLoop(String),
 	#[error("reading pixels back from the GPU failed: {0}")]
 	Readback(String),
 	#[cfg(feature = "image")]

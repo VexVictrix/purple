@@ -2,8 +2,12 @@
 //!
 //! The core is headless: create a [`Gpu`](gpu::Gpu), make
 //! [`Canvas`](canvas::Canvas)es and [`Texture`](canvas::Texture)s, draw,
-//! [`flush`](canvas::Canvas::flush). Windowing (winit) builds on top of this.
+//! [`flush`](canvas::Canvas::flush). Windowing (the `window` feature, on by
+//! default) builds on top of this: see [`window::Purple`].
 //! All sizes and coordinates are physical pixels.
+
+// On the web wgpu types are single-threaded, so `Arc` there is only for cheap clones.
+#![cfg_attr(target_arch = "wasm32", allow(clippy::arc_with_non_send_sync))]
 
 pub use crosslog;
 
@@ -12,6 +16,8 @@ mod error;
 pub mod gpu;
 pub mod prim;
 pub mod shapes;
+#[cfg(feature = "window")]
+pub mod window;
 
 pub use error::{Error, Result};
 
@@ -20,5 +26,7 @@ pub mod prelude {
 	pub use crate::gpu::Gpu;
 	pub use crate::prim::*;
 	pub use crate::shapes::*;
+	#[cfg(feature = "window")]
+	pub use crate::window::*;
 	pub use crate::{Error, Result};
 }

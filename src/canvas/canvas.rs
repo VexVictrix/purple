@@ -40,6 +40,22 @@ impl Canvas {
 		})
 	}
 
+	/// Change the size. Contents and pending drawing are discarded and the
+	/// canvas becomes transparent. Does nothing if the size is unchanged.
+	pub fn resize(&mut self, width: u32, height: u32) -> Result<()> {
+		let size = Dimensions::new(width, height);
+		if size == self.size() {
+			return Ok(());
+		}
+		let texture = Texture::new(self.texture.gpu(), size, wgpu::TextureUsages::RENDER_ATTACHMENT)?;
+		self.texture = texture;
+		self.scene.reset_and_resize(width as u16, height as u16);
+		self.deps.clear();
+		self.clear = None;
+		self.dirty = false;
+		Ok(())
+	}
+
 	pub fn size(&self) -> Dimensions<u32> {
 		self.texture.size()
 	}

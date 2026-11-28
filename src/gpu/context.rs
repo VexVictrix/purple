@@ -21,6 +21,9 @@ pub struct Gpu {
 }
 
 pub(crate) struct GpuInner {
+	/// Kept so windows can create surfaces. `None` for [`Gpu::from_wgpu`].
+	#[cfg_attr(not(feature = "window"), allow(dead_code))]
+	pub(crate) instance: Option<(wgpu::Instance, wgpu::Adapter)>,
 	pub(crate) device: wgpu::Device,
 	pub(crate) queue: wgpu::Queue,
 	/// Rendering has to go through one renderer at a time; scenes can be
@@ -64,7 +67,7 @@ impl Gpu {
 			})
 			.await
 			.map_err(|e| Error::RequestDevice(e.to_string()))?;
-		Ok(Self::from_wgpu(device, queue))
+		Ok(Self::from_parts(Some((instance, adapter)), device, queue))
 	}
 
 	/// Blocking version of [`Gpu::new`] for native targets.
@@ -74,7 +77,24 @@ impl Gpu {
 	}
 
 	/// Use a device you already have, e.g. to draw into another engine's frames.
+	///
+	/// A `Gpu` made this way can't open purple windows (no instance or adapter
+	/// to create surfaces with); use [`Gpu::from_wgpu_with_adapter`] for that.
 	pub fn from_wgpu(device: wgpu::Device, queue: wgpu::Queue) -> Self {
+		Self::from_parts(None, device, queue)
+	}
+
+	/// Use your own instance, adapter and device, keeping window support.
+	pub fn from_wgpu_with_adapter(
+		instance: wgpu::Instance,
+		adapter: wgpu::Adapter,
+		device: wgpu::Device,
+		queue: wgpu::Queue,
+	) -> Self {
+		Self::from_parts(Some((instance, adapter)), device, queue)
+	}
+
+	fn from_parts(instance: Option<(wgpu::Instance, wgpu::Adapter)>, device: wgpu::Device, queue: wgpu::Queue) -> Self {
 		let (renderer, resources) = Renderer::new(
 			&device,
 			&queue,
@@ -86,6 +106,7 @@ impl Gpu {
 		);
 		Self {
 			inner: Arc::new(GpuInner {
+				instance,
 				device,
 				queue,
 				render: Mutex::new(RenderCore {

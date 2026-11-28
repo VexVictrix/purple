@@ -5,8 +5,8 @@ edition = "2024"
 license = "MIT OR Apache-2.0"
 
 [features]
-default = []
-# Windowing through winit (step 2; nothing is gated on it yet).
+default = ["window"]
+# Windowing through winit.
 window = ["dep:winit"]
 # Decode PNG/JPEG/etc. into a PixelBuffer.
 image = ["dep:image"]
@@ -25,10 +25,13 @@ image = { version = "0.25", default-features = false, features = ["default-forma
 # Gamepads (with windowing):
 # gilrs = "0.11"
 
+[build-dependencies]
+wesl = "0.4"
+
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 pollster = "0.4"
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 web-sys = "0.3.107"
 wasm-bindgen-futures = "0.4.80"
-# web-time = "1.1.0"  # back with window input timing
+web-time = "1.1.0"
