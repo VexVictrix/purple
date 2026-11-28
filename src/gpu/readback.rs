@@ -44,7 +44,7 @@ pub(crate) async fn read_texture(gpu: &Gpu, texture: &wgpu::Texture, size: Dimen
 			depth_or_array_layers: 1,
 		},
 	);
-	gpu.queue().submit([encoder.finish()]);
+	gpu.submit([encoder.finish()]);
 
 	let (tx, rx) = futures_channel::oneshot::channel();
 	buffer.slice(..).map_async(wgpu::MapMode::Read, move |result| {

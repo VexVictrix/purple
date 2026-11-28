@@ -5,9 +5,12 @@ edition = "2024"
 license = "MIT OR Apache-2.0"
 
 [features]
-default = ["window", "default-font"]
+default = ["window", "threads", "default-font"]
 # Windowing through winit.
 window = ["dep:winit"]
+# Run each window on its own thread (native only; ignored on the web).
+# Window handlers must then be `Send`.
+threads = []
 # Bundle Inter Regular (OFL, ~300 KB) as the default font, so text looks
 # the same everywhere, including the web (which has no system fonts).
 default-font = []

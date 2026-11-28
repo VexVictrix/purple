@@ -32,6 +32,8 @@ pub(crate) struct GpuInner {
 	pub(crate) render: Mutex<RenderCore>,
 	next_texture_id: AtomicU64,
 	fonts: Fonts,
+	/// Serializes submits, presents and surface reconfiguration (see [`Gpu::submit`]).
+	submit: Mutex<()>,
 }
 
 pub(crate) struct RenderCore {
@@ -118,6 +120,7 @@ impl Gpu {
 				}),
 				next_texture_id: AtomicU64::new(1),
 				fonts: Fonts::new(),
+				submit: Mutex::new(()),
 			}),
 		}
 	}
@@ -125,6 +128,31 @@ impl Gpu {
 	/// The shared font collection.
 	pub fn fonts(&self) -> &Fonts {
 		&self.inner.fonts
+	}
+
+	/// Submit command buffers. Use this instead of `queue().submit` when
+	/// windows run on their own threads: reconfiguring a window's surface
+	/// (on resize) waits for the GPU to go idle and fails if another thread
+	/// submits during that wait, so submits and reconfigures share a lock.
+	pub fn submit(&self, commands: impl IntoIterator<Item = wgpu::CommandBuffer>) -> wgpu::SubmissionIndex {
+		let _guard = self.lock_submit();
+		self.inner.queue.submit(commands)
+	}
+
+	#[cfg_attr(not(feature = "window"), allow(dead_code))]
+	pub(crate) fn configure_surface(&self, surface: &wgpu::Surface<'_>, config: &wgpu::SurfaceConfiguration) {
+		let _guard = self.lock_submit();
+		surface.configure(&self.inner.device, config);
+	}
+
+	#[cfg_attr(not(feature = "window"), allow(dead_code))]
+	pub(crate) fn present(&self, frame: wgpu::SurfaceTexture) {
+		let _guard = self.lock_submit();
+		self.inner.queue.present(frame);
+	}
+
+	fn lock_submit(&self) -> MutexGuard<'_, ()> {
+		self.inner.submit.lock().unwrap_or_else(|e| e.into_inner())
 	}
 
 	/// The wgpu device, for custom pipelines and shaders.

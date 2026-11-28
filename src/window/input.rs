@@ -79,23 +79,20 @@ impl Input {
 		self.text.clear();
 	}
 
-	pub(crate) fn keyboard(&mut self, event: &KeyEvent) {
-		if let PhysicalKey::Code(code) = event.physical_key {
+	pub(crate) fn keyboard(&mut self, event: &KeyInput) {
+		if let Some(code) = event.code {
 			let state = self.keys.entry(code).or_default();
 			// `|=` so a press and release in the same frame both register.
-			match event.state {
-				ElementState::Pressed => {
-					state.pressed |= !event.repeat;
-					state.typed = true;
-					state.down = true;
-				}
-				ElementState::Released => {
-					state.released = true;
-					state.down = false;
-				}
+			if event.pressed {
+				state.pressed |= !event.repeat;
+				state.typed = true;
+				state.down = true;
+			} else {
+				state.released = true;
+				state.down = false;
 			}
 		}
-		if event.state == ElementState::Pressed
+		if event.pressed
 			&& let Some(text) = &event.text
 		{
 			self.text.push_str(text);
@@ -153,6 +150,30 @@ impl Input {
 					state.released = true;
 				}
 			}
+		}
+	}
+}
+
+/// A key event reduced to what purple uses; plain data, so it can be sent
+/// to a window's thread.
+#[derive(Clone, Debug)]
+pub(crate) struct KeyInput {
+	pub(crate) code: Option<KeyCode>,
+	pub(crate) pressed: bool,
+	pub(crate) repeat: bool,
+	pub(crate) text: Option<String>,
+}
+
+impl From<&KeyEvent> for KeyInput {
+	fn from(event: &KeyEvent) -> Self {
+		Self {
+			code: match event.physical_key {
+				PhysicalKey::Code(code) => Some(code),
+				PhysicalKey::Unidentified(_) => None,
+			},
+			pressed: event.state == ElementState::Pressed,
+			repeat: event.repeat,
+			text: event.text.as_ref().map(|t| t.to_string()),
 		}
 	}
 }

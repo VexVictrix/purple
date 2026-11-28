@@ -265,7 +265,7 @@ impl Canvas {
 				options,
 			)?;
 			// vello requires the encoder be submitted before the next render.
-			gpu.queue().submit([encoder.finish()]);
+			gpu.submit([encoder.finish()]);
 		}
 		// Only now (lock released) may dependency textures be dropped.
 		self.deps.clear();
@@ -307,7 +307,7 @@ impl Canvas {
 			(self.texture.view(), size),
 			params,
 		);
-		gpu.queue().submit([encoder.finish()]);
+		gpu.submit([encoder.finish()]);
 		Ok(())
 	}
 
@@ -329,7 +329,7 @@ impl Canvas {
 			(self.texture.view(), self.size()),
 			params,
 		);
-		gpu.queue().submit([encoder.finish()]);
+		gpu.submit([encoder.finish()]);
 		Ok(())
 	}
 
@@ -347,7 +347,7 @@ impl Canvas {
 			target: self.texture.view(),
 			size: self.size(),
 		});
-		gpu.queue().submit([encoder.finish()]);
+		gpu.submit([encoder.finish()]);
 		Ok(())
 	}
 
