@@ -1,0 +1,37 @@
+// purple effect API: the bindings and helpers an effect can use.
+//
+// Plain WGSL effects get this appended automatically. With WESL, import it
+// instead (purple's `wesl` feature provides the package):
+//     import purple::effect::{source_sample, target_size};
+//
+// Colors are premultiplied, sRGB-encoded RGBA, like every purple canvas.
+
+struct PurpleEffect {
+	target_size: vec2f,
+	source_size: vec2f,
+}
+
+@group(0) @binding(0) var purple_source: texture_2d<f32>;
+@group(0) @binding(1) var purple_sampler: sampler;
+@group(0) @binding(2) var<uniform> purple: PurpleEffect;
+
+// Filtered read of the source at `uv` (0..1), clamped at the edges.
+fn source_sample(uv: vec2f) -> vec4f {
+	return textureSampleLevel(purple_source, purple_sampler, uv, 0.0);
+}
+
+// Exact read of one source pixel, clamped to the source bounds.
+fn source_load(pixel: vec2i) -> vec4f {
+	let max_pixel = vec2i(purple.source_size) - vec2i(1);
+	return textureLoad(purple_source, clamp(pixel, vec2i(0), max_pixel), 0);
+}
+
+// Size of the canvas being written, in pixels.
+fn target_size() -> vec2f {
+	return purple.target_size;
+}
+
+// Size of the texture being read, in pixels.
+fn source_size() -> vec2f {
+	return purple.source_size;
+}

@@ -10,11 +10,14 @@
 #![cfg_attr(target_arch = "wasm32", allow(clippy::arc_with_non_send_sync))]
 
 pub use crosslog;
+/// The wgpu purple is built on, for custom passes and pipelines.
+pub use wgpu;
 
 pub mod canvas;
 mod error;
 pub mod gpu;
 pub mod prim;
+pub mod shader;
 pub mod shapes;
 pub mod text;
 #[cfg(feature = "window")]
@@ -26,6 +29,7 @@ pub mod prelude {
 	pub use crate::canvas::*;
 	pub use crate::gpu::Gpu;
 	pub use crate::prim::*;
+	pub use crate::shader::{CustomPass, Effect, Filter as EffectFilter};
 	pub use crate::shapes::*;
 	pub use crate::text::*;
 	#[cfg(feature = "window")]

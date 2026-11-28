@@ -20,6 +20,8 @@ pub enum Error {
 	InvalidPixelData { expected: usize, actual: usize },
 	#[error("render failed: {0}")]
 	Render(#[from] vello_gpu::RenderError),
+	#[error("shader error:\n{0}")]
+	Shader(String),
 	#[error("font error: {0}")]
 	Font(String),
 	#[error("window error: {0}")]

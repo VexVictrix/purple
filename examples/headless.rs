@@ -2,8 +2,13 @@
 //!
 //!     cargo run --example headless --features image -- out.png
 
+#[cfg(not(target_arch = "wasm32"))]
 use purple::prelude::*;
 
+#[cfg(target_arch = "wasm32")]
+fn main() {} // blocking GPU setup and file output are native-only
+
+#[cfg(not(target_arch = "wasm32"))]
 fn main() {
 	let path = std::env::args().nth(1).unwrap_or_else(|| "headless.png".into());
 	let gpu = Gpu::new_blocking().expect("no GPU adapter");
