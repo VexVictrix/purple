@@ -167,9 +167,8 @@ the API. Steps, each its own commit with the resize example still at 0 mismatche
       - `resized` gets the real time since the last frame instead of `delta = 0`.
 - [x] **5e. Port the examples and README** to initializers, vars and events.
 - Findings from 5d/5e (to address in 5h or later):
-  - `ctx.app()` takes `&mut self`, so it can't share an expression with `ctx[var]` reads
-    (e.g. inside one `println!`). Read into a local first, or add `&self` shorthands
-    like `ctx.is_open(id)`.
+  - ~~`ctx.app()` takes `&mut self`, so it can't share an expression with `ctx[var]`
+    reads.~~ Fixed in M2: app-level operations take `&self`.
   - Inside a listener, its own event's `len()` is 0 (the list is taken out while firing).
     Documented on `Event::len`.
 - [x] **5f. `Shared<T>`:** `Arc<Mutex<T>>` inside, `with(|t| …)`, `T: Send`.
@@ -181,11 +180,14 @@ the API. Steps, each its own commit with the resize example still at 0 mismatche
 ## Phase 5M — Procedural macros
 Designed in [macros-design.md](macros-design.md): shorthand over the explicit API,
 attribute macros on ordinary functions.
-- [ ] **M1.** `purple-macros` crate, re-exported behind a default `macros` feature.
-- [ ] **M2.** `#[purple::window]`: top-level `let mut` locals used by listeners become
-      window state (one hidden generic struct in one var, types inferred, access per
-      use). Tests for the rewrite rules (shadowing, nested closures, errors), and port
-      an example.
+- [x] **M1.** `purple-macros` crate, re-exported behind a default `macros` feature.
+- [x] **M2.** `#[purple::window]`: top-level `let mut` locals used by listeners become
+      window state (one var per local, types inferred, access per use). Tests for the
+      rewrite rules (shadowing, nested closures, macros, errors), compile tests against
+      the real API (`tests/window_macro.rs`), and the resize example uses it.
+      Along the way, `AppContext` became a shared view (`&self` methods, interior
+      mutability for its queues), so `ctx.app()` / `ctx.window()` can appear in an
+      expression that reads `ctx[var]`; that fixed the 5d finding.
 - [ ] **M3.** `#[purple::main]` and `#[purple::application]` (shared code).
 - [ ] **M4.** `#[derive(ShaderParams)]` with WGSL uniform layout and a generated
       WGSL struct; `apply_effect` / `draw_effect` take it.

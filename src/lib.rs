@@ -28,6 +28,14 @@ pub mod window;
 
 pub use error::{Error, Result};
 
+/// Procedural macros (the `macros` feature, on by default).
+///
+/// `#[purple::window]` lets a window initializer's listeners share plain
+/// `let mut` locals. (The attribute and the `window` module share a name;
+/// Rust keeps macros and modules apart.)
+#[cfg(feature = "macros")]
+pub use purple_macros::window;
+
 pub mod prelude {
 	pub use crate::canvas::*;
 	pub use crate::gpu::{Gpu, GpuOptions, RenderCore};

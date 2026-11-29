@@ -1,6 +1,6 @@
 # Procedural macros: design
 
-Status: **agreed direction, not implemented yet.** Builds on the window API in
+Status: `#[purple::window]` **implemented** (M1, M2); the rest agreed, not implemented. Builds on the window API in
 [window-api-design.md](window-api-design.md). Order of work:
 `#[purple::window]`, then `#[purple::application]` with `#[purple::main]`, then
 `#[derive(ShaderParams)]`.
@@ -65,31 +65,26 @@ fn game(w: &mut WindowSetup) {
 - Explicit `w.var(…)` / `ctx[var]` can be mixed in freely.
 
 ### Expansion
-1. One hidden generic struct holds all state locals, one type parameter per
-   field, so every type is inferred (an annotation like `let mut hits: u32 = 0`
-   becomes that field's concrete type):
-   ```rust
-   struct __WindowState<A, B, C> { pos: A, hits: B, trail: C }
-   ```
-2. Right before the **first listener that uses state**, the locals move into one
-   window var:
-   ```rust
-   let __state = w.var(__WindowState { pos, hits, trail });
-   ```
-   Before that point they are ordinary locals (the initializer can still adjust
-   them). After it, uses in the initializer body become `w.vars[__state].pos`.
-3. Inside listeners, closures become `move`, and **each use** of a state local
-   becomes a field access through the window's vars:
-   `hits` → `ctx.vars[__state].hits`, where `ctx` is the closure's first parameter
-   (whatever it is named).
+Each shared `let mut` becomes its own window var, and each use goes through it:
 
-**Why per use, not one destructure per listener:** destructuring at the top of a
-listener would keep `ctx.vars` borrowed for the whole body, so `ctx.app()` or
-`ctx.window()` (which borrow all of `ctx`) couldn't be called in it. Per-use access
-borrows only for the expression, and `ctx.vars` vs `ctx.canvas` / `ctx.input` are
-separate fields, so drawing while reading state still works.
-Cost: one var check (~2–5 ns) per use. For hot loops, borrow once by hand
-(`let trail = &mut ctx.vars[…]`) or keep that data in an explicit var.
+```text
+let mut hits = 0;                     let hits = w.var(0);
+let mut pos: Point = Point::ZERO;     let pos = w.var::<Point>(Point::ZERO);
+hits += 10;                    =>     w.vars[hits] += 10;
+w.on.frame += |ctx| hits += 1;        w.on.frame += move |ctx| ctx.vars[hits] += 1;
+```
+
+- The local's name becomes the `Var` handle; types are inferred as usual (an
+  annotation becomes `w.var::<Type>(…)`).
+- In the initializer, uses become `w.vars[name]` (`w` = the function's first
+  parameter); in listeners, `ctx.vars[name]` (`ctx` = the listener's first
+  parameter, whatever it is named). Listeners that use state become `move`.
+- **Per-use access**, not one destructure per listener: destructuring would keep
+  `ctx.vars` borrowed for the whole body. Per use, `ctx.canvas`, `ctx.input` and the
+  app (`ctx.app()`, `ctx.window()`, which take `&self`) stay usable alongside state.
+  Cost: one var check (~2–5 ns) per use; for hot loops, borrow once by hand.
+- (An earlier draft packed all state into one hidden generic struct. With per-use
+  access that buys nothing, so each local is its own var.)
 
 ### Rules the macro must get right
 - **Shadowing:** a `let pos` (or a closure/match parameter named `pos`) inside a
@@ -98,14 +93,17 @@ Cost: one var check (~2–5 ns) per use. For hot loops, borrow once by hand
   borrowing through the listener's `ctx`. A nested closure that outlives the
   call (e.g. registered as another listener via `ctx.on…`) is itself a listener
   and uses its own `ctx` parameter.
-- **Macros inside listener bodies** (`println!("{hits}")`, `format!`): their
-  arguments are parsed and rewritten where they are expressions; implicit format
-  captures (`"{hits}"`) need rewriting the format string or an error suggesting
-  `"{}", hits`. To decide during implementation.
+- **Macros inside listener bodies:** arguments of macros that parse as
+  comma-separated expressions are rewritten. In the standard formatting macros
+  (`println!`, `format!`, `write!`, `panic!`, `assert!`, log macros, …), implicit
+  captures like `"{hits}"` or `"{:width$}"` become explicit named arguments
+  (`hits = ctx.vars[hits]`). Other macros purple can't look into: using state there
+  is an error suggesting a local copy.
 - **References that escape:** `let r = &mut hits;` inside a listener is fine
   (borrows `ctx.vars` for `r`'s lifetime), same rules as normal Rust.
-- `let mut` with patterns (`let mut (a, b) = …`) or without an initializer:
-  not supported; clear error.
+- `let mut` with patterns (`let (mut a, mut b) = …`) or without an initializer
+  isn't turned into state; it behaves like normal Rust (so sharing it between
+  listeners is a normal borrow error).
 
 ## `#[purple::main]`
 
@@ -162,8 +160,7 @@ ctx.canvas.apply_effect(&ripple, &Ripple { time, strength: 1.0, center });
 - `#[shader_params(storage)]` later, for storage-buffer layout.
 
 ## Open
-1. Implicit format-string captures (`"{hits}"`) inside listeners: rewrite them,
-   or error with a suggestion?
-2. Whether `#[purple::window]` should also work on a closure passed to
+1. Whether `#[purple::window]` should also work on a closure passed to
    `create_window` (`create_window(config, #[purple::window] |w| …)`): attributes
    on closure expressions aren't stable Rust yet, so functions only for now.
+2. `syn` 3 is out; the macros use `syn` 2 for now.
