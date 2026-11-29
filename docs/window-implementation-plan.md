@@ -130,18 +130,47 @@ Goal: `create_window` returns an id, and any window can be changed at runtime.
 - [x] **Unit tests** for `Input`: press+release in one frame, focus loss, repeat vs.
       pressed, physical vs. logical on a simulated AZERTY key, case, release after the
       meaning changed, scroll accumulation, text.
-- [ ] Discussion item, not implementation: an event-based model next to polling (Q3).
+- [x] Discussion item: an event-based model next to polling. Decided in
+      [window-api-design.md](window-api-design.md) (events with `+=`, polling stays).
 - Not tested with a real keyboard: the conversions are thin, but no one has pressed keys
   on AZERTY or with a dead key yet.
 
-## Phase 5 — Handler gets the window at creation (2.5, D4)
-Keep `create_window(config, handler)` exactly as is, and add:
-- [ ] `create_window_with(config, |ctx: &mut WindowContext| -> impl WindowHandler)`.
-      The factory runs once the window and canvas exist, so handlers can size GPU
-      resources to the window without `Option` fields. Still a closure, still your style.
-- [ ] `WindowHandler::closed(&mut self, ctx)`: the last call, for cleanup or saving state.
-- [ ] Fix `resized` getting `delta = 0` (pass the real time since the last frame).
-- [ ] `suspended`/`resumed` only if mobile or web tab-hiding is in scope (Q5).
+## Phase 5 — Window vars, events and cross-window data
+Designed in [window-api-design.md](window-api-design.md) (replaces the earlier
+`create_window_with` / `WindowHandler` plan). Built single-threaded first, but shaped
+so Phase 7 only changes *where* a window runs: events reach a window as plain data,
+and the initializer is `MaybeSend` from the start, so adding threads doesn't change
+the API. Steps, each its own commit with the resize example still at 0 mismatches:
+
+- [x] **5a. `Event` lists** (`listeners.rs`): `Event<Args>` with `+=` (`AddAssign`),
+      `.add(f) -> Subscription` (removes on drop or `cancel()`), and listener return
+      values `()` / `Listen::Stop` through a small trait. Dispatch takes the list out
+      while firing, so listeners can add or remove listeners; changes merge after.
+      Unit tests, no window needed.
+- [x] **5b. Window vars** (`vars.rs`): `Vars` storage owned by a window, `Var<T>`
+      (manual `Copy`, `T: 'static`), `Index`/`IndexMut`, `get`, `get2_mut`, a clear
+      panic for another window's `Var`. Unit tests, no window needed.
+- [x] **5c. Window input as plain data:** `convert.rs` turns each winit `WindowEvent`
+      into a crate-private purple enum, and `state.rs` handles only that. No more
+      winit event types in `state.rs`, which is what Phase 7 forwards over a channel.
+- [ ] **5d. Setup, context and events:**
+      - `create_window(config, |w| …)`: the initializer runs once the window and
+        canvas exist and gets `w: &mut WindowSetup` (`w.var`, `w.on`, `w.gpu()`,
+        size). Bound: `MaybeSend` (`Send` with the `threads` feature on native, no
+        bound on the web).
+      - `w.on` / `ctx.on`: `frame`, `resized`, `close_requested`, `key_down`, `key_up`,
+        `text`, `mouse_down`, `mouse_up`, `mouse_moved`, `scroll`, `focus`. Polling
+        through `ctx.input` stays.
+      - `WindowContext` gets public fields `canvas`, `input`, `vars`, `on`; `ctx[var]`
+        through `Index` on the context.
+      - The public `WindowHandler` trait goes away.
+      - `resized` gets the real time since the last frame instead of `delta = 0`.
+- [ ] **5e. Port the examples and README** to initializers, vars and events.
+- [ ] **5f. `Shared<T>`:** `Arc<Mutex<T>>` inside, `with(|t| …)`, `T: Send`.
+- [ ] **5g. Messages:** `app.window(id).send(msg)`, received as an event on the target
+      window.
+- [ ] **5h. Optional extras** once the above feels right: `var!`, `state!`, a catch-all
+      event, lifecycle events (open questions 2, 3 and 5 in the design doc).
 
 ## Phase 6 — Tests & docs for the single-threaded module
 - [ ] Unit tests from phases 3–4 run in CI without a GPU.
@@ -150,8 +179,10 @@ Keep `create_window(config, handler)` exactly as is, and add:
 - [ ] Manual checklist from §6 of the rewrite doc, single-threaded rows.
 - [ ] README + `lib.rs` docs for the new API.
 
-## Phase 7 — Threads & web workers (D1, 2.8) — design spike first
-Last, because it's what broke resizing before. Start with a short design note, not code.
+## Phase 7 — Threads & web workers (D1, 2.8)
+Last, because it's what broke resizing before. The native design is written up in
+[window-api-design.md](window-api-design.md#native-threading-one-thread-per-window):
+one thread per window, window events thread-local, initializer `MaybeSend`.
 
 **Constraints already known**
 - winit events always arrive on the main thread, both native and web.
