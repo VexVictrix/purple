@@ -178,6 +178,18 @@ the API. Steps, each its own commit with the resize example still at 0 mismatche
 - ~~**5h. Optional extras**~~ Skipped for now; once the above feels right: `var!`, `state!`, a catch-all
       event, lifecycle events (open questions 2, 3 and 5 in the design doc).
 
+## Phase 5M — Procedural macros
+Designed in [macros-design.md](macros-design.md): shorthand over the explicit API,
+attribute macros on ordinary functions.
+- [ ] **M1.** `purple-macros` crate, re-exported behind a default `macros` feature.
+- [ ] **M2.** `#[purple::window]`: top-level `let mut` locals used by listeners become
+      window state (one hidden generic struct in one var, types inferred, access per
+      use). Tests for the rewrite rules (shadowing, nested closures, errors), and port
+      an example.
+- [ ] **M3.** `#[purple::main]` and `#[purple::application]` (shared code).
+- [ ] **M4.** `#[derive(ShaderParams)]` with WGSL uniform layout and a generated
+      WGSL struct; `apply_effect` / `draw_effect` take it.
+
 ## Phase 6 — Tests & docs for the single-threaded module
 - [ ] Unit tests from phases 3–4 run in CI without a GPU.
 - [ ] Turn the resize example's mismatch counter into a headless-friendly check where
