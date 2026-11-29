@@ -14,12 +14,11 @@ use std::sync::Arc;
 
 use crosslog::prelude::{error, warn};
 use winit::dpi::PhysicalSize;
-use winit::event::WindowEvent;
 use winit::event_loop::ActiveEventLoop;
 use winit::window::{Fullscreen, Window};
 
 use super::context::Setting;
-use super::convert;
+use super::event::WindowInput;
 use super::pacing::{self, Instant, PacingState, Redraw, Wake};
 use super::present::Presenter;
 use super::{AppContext, Input, WindowConfig, WindowContext, WindowHandler, WindowId};
@@ -177,11 +176,11 @@ impl WindowState {
 	}
 
 	/// Handle one winit event. Returns `true` if the window should close.
-	pub(crate) fn event(&mut self, app: &mut AppContext, event: WindowEvent) -> bool {
+	pub(crate) fn event(&mut self, app: &mut AppContext, input: WindowInput) -> bool {
 		let mut close = false;
-		match event {
-			WindowEvent::Resized(size) => self.resize(app, size.width, size.height, &mut close),
-			WindowEvent::RedrawRequested => {
+		match input {
+			WindowInput::Resized(size) => self.resize(app, size.width, size.height, &mut close),
+			WindowInput::Redraw => {
 				// Not every size change sends `Resized`: when
 				// `request_inner_size` applies the size immediately (always on
 				// Wayland) winit sends no event. So check before every frame.
@@ -191,12 +190,12 @@ impl WindowState {
 					self.frame(app, &mut close);
 				}
 			}
-			WindowEvent::CloseRequested => {
+			WindowInput::CloseRequested => {
 				let mut accept = true;
 				self.with_context(app, 0.0, &mut close, |h, ctx| accept = h.close_requested(ctx));
 				close |= accept;
 			}
-			WindowEvent::Occluded(occluded) => {
+			WindowInput::Occluded(occluded) => {
 				self.occluded = occluded;
 				if occluded {
 					self.next_frame_at = None;
@@ -204,19 +203,13 @@ impl WindowState {
 					self.window.request_redraw();
 				}
 			}
-			WindowEvent::Focused(focused) => self.input.focus(focused),
-			WindowEvent::CursorMoved { position, .. } => self.input.cursor_moved(convert::point(position)),
-			WindowEvent::CursorLeft { .. } => self.input.cursor_left(),
-			WindowEvent::MouseInput { state, button, .. } => {
-				let Some(button) = convert::mouse_button(button) else {
-					return false;
-				};
-				self.input.mouse_input(button, convert::pressed(state));
-			}
-			WindowEvent::MouseWheel { delta, .. } => self.input.scroll(convert::scroll(delta)),
-			WindowEvent::KeyboardInput { event, .. } => self.input.keyboard(convert::key_event(&event)),
-			WindowEvent::ModifiersChanged(modifiers) => self.input.set_modifiers(convert::modifiers(&modifiers)),
-			_ => return false,
+			WindowInput::Focused(focused) => self.input.focus(focused),
+			WindowInput::CursorMoved(position) => self.input.cursor_moved(position),
+			WindowInput::CursorLeft => self.input.cursor_left(),
+			WindowInput::Mouse { button, pressed } => self.input.mouse_input(button, pressed),
+			WindowInput::Scroll(delta) => self.input.scroll(delta),
+			WindowInput::Key(key) => self.input.keyboard(key),
+			WindowInput::Modifiers(modifiers) => self.input.set_modifiers(modifiers),
 		}
 		// Input arrived: an on-demand window should show its effect.
 		if self.redraw == Redraw::OnDemand && !close {

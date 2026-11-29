@@ -6,6 +6,7 @@ use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 
 use super::context::{AppState, Command};
+use super::convert;
 use super::pacing::Instant;
 use super::state::WindowState;
 use super::{AppContext, WindowId};
@@ -97,11 +98,14 @@ impl ApplicationHandler<GpuReady> for Runner {
 
 	fn window_event(&mut self, event_loop: &ActiveEventLoop, id: winit::window::WindowId, event: WindowEvent) {
 		let Some(&id) = self.by_winit.get(&id) else { return };
+		let Some(input) = convert::window_input(event) else {
+			return;
+		};
 		let (Some(state), Some(window)) = (self.state.as_mut(), self.windows.get_mut(&id)) else {
 			return;
 		};
 		let mut app = AppContext { event_loop, state };
-		if window.event(&mut app, event) {
+		if window.event(&mut app, input) {
 			self.close(id);
 		}
 		self.after_callback(event_loop);

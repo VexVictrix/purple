@@ -2,14 +2,36 @@
 //! that knows winit's event types.
 
 use winit::dpi::PhysicalPosition;
-use winit::event::{ElementState, MouseScrollDelta};
+use winit::event::{ElementState, MouseScrollDelta, WindowEvent};
 use winit::keyboard::PhysicalKey;
 
-use super::event::{Key, KeyEvent, LogicalKey, Modifiers, MouseButton, ScrollDelta};
+use super::event::{Key, KeyEvent, LogicalKey, Modifiers, MouseButton, ScrollDelta, WindowInput};
 use super::keys::{key_from_winit, named_from_winit};
-use crate::prim::{Point, Vec2};
+use crate::prim::{Dimensions, Point, Vec2};
 
-pub(crate) fn key_event(event: &winit::event::KeyEvent) -> KeyEvent {
+/// A winit window event as [`WindowInput`], or `None` for events purple
+/// doesn't use.
+pub(crate) fn window_input(event: WindowEvent) -> Option<WindowInput> {
+	Some(match event {
+		WindowEvent::Resized(size) => WindowInput::Resized(Dimensions::new(size.width, size.height)),
+		WindowEvent::RedrawRequested => WindowInput::Redraw,
+		WindowEvent::CloseRequested => WindowInput::CloseRequested,
+		WindowEvent::Occluded(occluded) => WindowInput::Occluded(occluded),
+		WindowEvent::Focused(focused) => WindowInput::Focused(focused),
+		WindowEvent::CursorMoved { position, .. } => WindowInput::CursorMoved(point(position)),
+		WindowEvent::CursorLeft { .. } => WindowInput::CursorLeft,
+		WindowEvent::MouseInput { state, button, .. } => WindowInput::Mouse {
+			button: mouse_button(button)?,
+			pressed: state == ElementState::Pressed,
+		},
+		WindowEvent::MouseWheel { delta, .. } => WindowInput::Scroll(scroll(delta)),
+		WindowEvent::KeyboardInput { event, .. } => WindowInput::Key(key_event(&event)),
+		WindowEvent::ModifiersChanged(m) => WindowInput::Modifiers(modifiers(&m)),
+		_ => return None,
+	})
+}
+
+fn key_event(event: &winit::event::KeyEvent) -> KeyEvent {
 	KeyEvent {
 		key: match event.physical_key {
 			PhysicalKey::Code(code) => key_from_winit(code),
@@ -62,7 +84,7 @@ fn logical_key(key: &winit::keyboard::Key) -> LogicalKey {
 	}
 }
 
-pub(crate) fn modifiers(modifiers: &winit::event::Modifiers) -> Modifiers {
+fn modifiers(modifiers: &winit::event::Modifiers) -> Modifiers {
 	let state = modifiers.state();
 	Modifiers {
 		shift: state.shift_key(),
@@ -73,7 +95,7 @@ pub(crate) fn modifiers(modifiers: &winit::event::Modifiers) -> Modifiers {
 }
 
 /// `None` for buttons purple doesn't name.
-pub(crate) fn mouse_button(button: winit::event::MouseButton) -> Option<MouseButton> {
+fn mouse_button(button: winit::event::MouseButton) -> Option<MouseButton> {
 	use winit::event::MouseButton as W;
 	Some(match button {
 		W::Left => MouseButton::Left,
@@ -85,17 +107,13 @@ pub(crate) fn mouse_button(button: winit::event::MouseButton) -> Option<MouseBut
 	})
 }
 
-pub(crate) fn pressed(state: ElementState) -> bool {
-	state == ElementState::Pressed
-}
-
-pub(crate) fn scroll(delta: MouseScrollDelta) -> ScrollDelta {
+fn scroll(delta: MouseScrollDelta) -> ScrollDelta {
 	match delta {
 		MouseScrollDelta::LineDelta(x, y) => ScrollDelta::Lines(Vec2::new(x, y)),
 		MouseScrollDelta::PixelDelta(p) => ScrollDelta::Pixels(Vec2::new(p.x, p.y)),
 	}
 }
 
-pub(crate) fn point(position: PhysicalPosition<f64>) -> Point {
+fn point(position: PhysicalPosition<f64>) -> Point {
 	Point::new(position.x, position.y)
 }

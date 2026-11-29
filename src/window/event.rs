@@ -3,7 +3,7 @@
 //! `convert.rs` (and `keys.rs` for the key enums).
 
 pub use super::keys::{Key, NamedKey};
-use crate::prim::Vec2;
+use crate::prim::{Dimensions, Point, Vec2};
 
 /// What a key means in the current keyboard layout.
 ///
@@ -94,4 +94,38 @@ pub(crate) enum ScrollDelta {
 	Lines(Vec2),
 	/// Touchpads and smooth scrolling: physical pixels to scroll.
 	Pixels(Vec2),
+}
+
+/// Everything a window reacts to, as plain data: converted from winit on
+/// the event loop thread, so it can later be sent to a window's own thread.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum WindowInput {
+	/// New inner size, physical pixels.
+	Resized(Dimensions<u32>),
+	/// Time to draw a frame.
+	Redraw,
+	CloseRequested,
+	Occluded(bool),
+	Focused(bool),
+	CursorMoved(Point),
+	CursorLeft,
+	Mouse {
+		button: MouseButton,
+		pressed: bool,
+	},
+	Scroll(ScrollDelta),
+	Key(KeyEvent),
+	Modifiers(Modifiers),
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	/// Window input is forwarded to window threads later (plan Phase 7).
+	#[test]
+	fn window_input_is_plain_sendable_data() {
+		fn send<T: Send + 'static>() {}
+		send::<WindowInput>();
+	}
 }
