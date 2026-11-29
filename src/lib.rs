@@ -26,15 +26,26 @@ pub mod text;
 #[cfg(feature = "window")]
 pub mod window;
 
+#[cfg(all(feature = "macros", feature = "window"))]
+#[doc(hidden)]
+#[path = "macro_support.rs"]
+pub mod __private;
+
 pub use error::{Error, Result};
 
 /// Procedural macros (the `macros` feature, on by default).
 ///
-/// `#[purple::window]` lets a window initializer's listeners share plain
-/// `let mut` locals. (The attribute and the `window` module share a name;
-/// Rust keeps macros and modules apart.)
+/// - `#[purple::window]` lets a window initializer's listeners share plain
+///   `let mut` locals.
+/// - `#[purple::main]` turns a function taking `&AppContext` into the app's
+///   entry point, on native and the web.
+/// - `#[purple::application(title = "…", …)]` makes a window initializer the
+///   whole app: one window, opened directly.
+///
+/// (The `window` attribute and the `window` module share a name; Rust keeps
+/// macros and modules apart.)
 #[cfg(feature = "macros")]
-pub use purple_macros::window;
+pub use purple_macros::{application, main, window};
 
 pub mod prelude {
 	pub use crate::canvas::*;

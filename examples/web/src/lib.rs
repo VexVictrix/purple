@@ -7,7 +7,6 @@
 
 use purple::prelude::*;
 use purple::wgpu;
-use wasm_bindgen::prelude::*;
 
 const GREYSCALE: &str = "
 fn effect(uv: vec2f, pixel: vec2f) -> vec4f {
@@ -15,58 +14,59 @@ fn effect(uv: vec2f, pixel: vec2f) -> vec4f {
 	return vec4f(vec3f(dot(c.rgb, vec3f(0.299, 0.587, 0.114))), c.a);
 }";
 
-#[wasm_bindgen(start)]
-pub fn start() {
-	std::panic::set_hook(Box::new(|info| web_sys::console::error_1(&info.to_string().into())));
+/// `?webgl` in the page's URL forces the WebGL2 fallback.
+fn gpu_options() -> GpuOptions {
 	let force_webgl = web_sys::window()
 		.and_then(|w| w.location().search().ok())
 		.is_some_and(|query| query.contains("webgl"));
-	let options = if force_webgl {
+	if force_webgl {
 		GpuOptions::default().force_webgl()
 	} else {
 		GpuOptions::default()
-	};
+	}
+}
 
-	Purple::run_with(options, |app| {
-		let backend = match app.gpu().backend() {
-			Some(wgpu::Backend::BrowserWebGpu) => "WebGPU",
-			Some(wgpu::Backend::Gl) => "WebGL2",
-			_ => "unknown backend",
+/// Not called `main`, so `#[purple::main]` makes it the wasm start function
+/// (it also logs panics to the console).
+#[purple::main(gpu = gpu_options())]
+pub fn start(app: &AppContext) -> purple::Result<()> {
+	let backend = match app.gpu().backend() {
+		Some(wgpu::Backend::BrowserWebGpu) => "WebGPU",
+		Some(wgpu::Backend::Gl) => "WebGL2",
+		_ => "unknown backend",
+	};
+	web_sys::console::log_1(&format!("purple: using {backend}").into());
+	app.create_window(
+		WindowConfig::new().with_canvas_id("main").with_size(720, 420),
+		move |w| demo(w, backend),
+	)?;
+	// WebGL2 can only show one canvas; opening the second then fails
+	// right here, and the page shows just the first.
+	let second = app.create_window(WindowConfig::new().with_canvas_id("second").with_size(240, 240), |w| {
+		let frames = w.var(0u64);
+		w.on.frame += move |ctx| {
+			ctx[frames] += 1;
+			let spin = ctx[frames] as f64 * 0.04;
+			let c = &mut ctx.canvas;
+			c.clear(Color::rgb(28, 20, 44));
+			c.fill(
+				&circle_segment(120.0, 110.0, 80.0, 45.0, spin, 4.2),
+				Color::rgb(255, 170, 60),
+				Affine::IDENTITY,
+			);
+			c.text(
+				"second canvas",
+				&TextStyle::new(16.0, Color::WHITE)
+					.with_max_width(240.0)
+					.with_align(Alignment::Center),
+				Affine::IDENTITY.translate(0, 205),
+			);
 		};
-		web_sys::console::log_1(&format!("purple: using {backend}").into());
-		app.create_window(
-			WindowConfig::new().with_canvas_id("main").with_size(720, 420),
-			move |w| demo(w, backend),
-		)
-		.expect("could not open the main canvas");
-		// WebGL2 can only show one canvas; opening the second then fails
-		// right here, and the page shows just the first.
-		let second = app.create_window(WindowConfig::new().with_canvas_id("second").with_size(240, 240), |w| {
-			let frames = w.var(0u64);
-			w.on.frame += move |ctx| {
-				ctx[frames] += 1;
-				let spin = ctx[frames] as f64 * 0.04;
-				let c = &mut ctx.canvas;
-				c.clear(Color::rgb(28, 20, 44));
-				c.fill(
-					&circle_segment(120.0, 110.0, 80.0, 45.0, spin, 4.2),
-					Color::rgb(255, 170, 60),
-					Affine::IDENTITY,
-				);
-				c.text(
-					"second canvas",
-					&TextStyle::new(16.0, Color::WHITE)
-						.with_max_width(240.0)
-						.with_align(Alignment::Center),
-					Affine::IDENTITY.translate(0, 205),
-				);
-			};
-		});
-		if let Err(e) = second {
-			web_sys::console::log_1(&format!("purple: second canvas stays empty: {e}").into());
-		}
-	})
-	.unwrap();
+	});
+	if let Err(e) = second {
+		web_sys::console::log_1(&format!("purple: second canvas stays empty: {e}").into());
+	}
+	Ok(())
 }
 
 fn demo(w: &mut WindowSetup, backend: &'static str) {

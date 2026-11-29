@@ -24,24 +24,20 @@ struct Links {
 	pixels: WindowId,
 }
 
-fn main() {
-	Purple::run(|app| {
-		let bounces = Shared::new(0u32);
-		let shown = bounces.clone();
-		let pixels = app
-			.create_window(
-				WindowConfig::new().with_title("purple: pixels").with_size(512, 512),
-				move |w| pixels(w, shown),
-			)
-			.expect("could not open the pixels window");
-		let links = Links { bounces, pixels };
-		app.create_window(
-			WindowConfig::new().with_title("purple: shapes (N = new window, Space = pulse, Esc = close)"),
-			move |w| shapes(w, links),
-		)
-		.expect("could not open the shapes window");
-	})
-	.unwrap();
+#[purple::main]
+fn main(app: &AppContext) -> purple::Result<()> {
+	let bounces = Shared::new(0u32);
+	let shown = bounces.clone();
+	let pixels = app.create_window(
+		WindowConfig::new().with_title("purple: pixels").with_size(512, 512),
+		move |w| pixels(w, shown),
+	)?;
+	let links = Links { bounces, pixels };
+	app.create_window(
+		WindowConfig::new().with_title("purple: shapes (N = new window, Space = pulse, Esc = close)"),
+		move |w| shapes(w, links),
+	)?;
+	Ok(())
 }
 
 /// A window initializer can be a plain function, so N can open more of them.

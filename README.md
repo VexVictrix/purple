@@ -77,6 +77,27 @@ fn main() {
 }
 ```
 
+Or, with the macros (the `macros` feature, on by default), the whole app is one
+function whose listeners share plain `let mut` locals:
+
+```rust
+use purple::prelude::*;
+
+#[purple::application(title = "Hello purple", size = (800, 600))]
+fn hello(w: &mut WindowSetup) {
+    let mut clicks = 0;
+    w.on.mouse_down += |ctx, _button| clicks += 1;
+    w.on.frame += |ctx| {
+        ctx.canvas.clear(Color::rgb(24, 16, 36));
+        ctx.canvas.text(
+            &format!("Hello, purple ({clicks} clicks)"),
+            &TextStyle::new(32.0, Color::WHITE).bold(),
+            Affine::IDENTITY.translate(24, 24),
+        );
+    };
+}
+```
+
 `create_window` opens the window right away, runs the initializer (`|w| …`) to
 set it up, and returns its `WindowId`, or the error if it couldn't be opened.
 
@@ -100,6 +121,11 @@ set it up, and returns its `WindowId`, or the error if it couldn't be opened.
       w.on.frame += |ctx| println!("{clicks} clicks");
   }
   ```
+- **`#[purple::main]`** turns `fn main(app: &AppContext) -> purple::Result<()>` into
+  the app's entry point on native and the web: errors are printed (exit code 1) or
+  logged to the browser console, and logging is set up. **`#[purple::application]`**
+  does that plus `#[purple::window]` for a single window, with the `WindowConfig`
+  settings as arguments.
 - **Between windows:** `Shared<T>` for data several windows read and write
   (`score.with(|s| *s += 1)`), and typed messages for notifications:
   `app.window(id).send(Pulse)`, received with `*w.on.message::<Pulse>() += |ctx, pulse| …`.
@@ -120,7 +146,9 @@ let pixels = pollster::block_on(canvas.read_pixels())?;
 
 | Example | Shows | Run |
 |---|---|---|
-| `windows` | Two windows: animated shapes and text, and CPU-drawn pixels | `cargo run --example windows` |
+| `application` | The shortest app: `#[purple::application]` and shared `let mut` locals | `cargo run --example application` |
+| `windows` | Several windows sharing data and sending messages | `cargo run --example windows` |
+| `resize` | Resize test bed, written with `#[purple::window]` | `cargo run --example resize -- --auto` |
 | `effects` | A WESL ripple effect and a WGSL greyscale effect | `cargo run --example effects --features wesl` |
 | `headless` | Drawing without a window and saving a PNG | `cargo run --example headless --features image -- out.png` |
 | `examples/web` | Purple in the browser, WebGPU or WebGL2 | see [Running on the web](#running-on-the-web) |
@@ -131,7 +159,7 @@ let pixels = pollster::block_on(canvas.read_pixels())?;
 |---|---|---|
 | `window` | yes | Windows through winit (`Purple::run`). Without it, purple is headless. |
 | `threads` | yes | Currently ignored: windows run on the main thread while the window module is being rewritten. |
-| `macros` | yes | Procedural macros: `#[purple::window]`. |
+| `macros` | yes | Procedural macros: `#[purple::application]`, `#[purple::main]`, `#[purple::window]`. |
 | `default-font` | yes | Bundle the Inter font (about 300 KB) as the default font. |
 | `wesl` | no | Purple's effect API as a WESL package, plus `shader::wesl_compiler`. |
 | `image` | no | Decode PNG, JPEG and other formats into a `PixelBuffer`. |

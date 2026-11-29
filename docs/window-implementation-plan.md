@@ -188,7 +188,7 @@ attribute macros on ordinary functions.
       Along the way, `AppContext` became a shared view (`&self` methods, interior
       mutability for its queues), so `ctx.app()` / `ctx.window()` can appear in an
       expression that reads `ctx[var]`; that fixed the 5d finding.
-- [ ] **M3.** `#[purple::main]` and `#[purple::application]` (shared code).
+- [x] **M3.** `#[purple::main]` and `#[purple::application]` (shared code).
 - [ ] **M4.** `#[derive(ShaderParams)]` with WGSL uniform layout and a generated
       WGSL struct; `apply_effect` / `draw_effect` take it.
 

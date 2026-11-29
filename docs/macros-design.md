@@ -1,6 +1,6 @@
 # Procedural macros: design
 
-Status: `#[purple::window]` **implemented** (M1, M2); the rest agreed, not implemented. Builds on the window API in
+Status: `#[purple::window]`, `#[purple::main]` and `#[purple::application]` **implemented** (M1–M3); `#[derive(ShaderParams)]` agreed, not implemented. Builds on the window API in
 [window-api-design.md](window-api-design.md). Order of work:
 `#[purple::window]`, then `#[purple::application]` with `#[purple::main]`, then
 `#[derive(ShaderParams)]`.
@@ -116,8 +116,14 @@ fn main(app: &mut AppContext) -> purple::Result<()> {
 ```
 - Native: expands to a real `fn main()` that runs `Purple::run`, returns the
   error from the body (or from startup) as a failure exit code with the message.
-- Web: adds `#[wasm_bindgen(start)]` and a panic hook that logs to the console.
-- Sets up logging so purple's `crosslog` messages are visible by default.
+- Web: a panic hook that logs to the console. A function named `main` (a binary,
+  e.g. built with trunk) needs nothing else; under any other name (e.g. `start` in a
+  library built with wasm-pack) it gets `#[wasm_bindgen(start)]`, through purple's
+  re-export, so the app needn't depend on `wasm-bindgen` itself.
+- Expands to an inner function with the user's signature, called by
+  `purple::__private::run` (hidden; returns `()` or `Result<(), impl Display>`).
+- Sets up logging (warnings and errors; `RUST_LOG` overrides it on native) so
+  purple's `crosslog` messages are visible by default.
 - Arguments: `gpu = expr` for `GpuOptions` (e.g. `force_webgl`).
 - The body may return `()` or a `Result`.
 
@@ -135,7 +141,7 @@ fn game(w: &mut WindowSetup) {
   stays an ordinary initializer (reusable elsewhere), and a `fn main()` is
   generated that opens one window with it.
 - Arguments cover every `WindowConfig` option (`title`, `size`, `min_size`,
-  `fullscreen`, `decorations`, `resizable`, `vsync`, `redraw`, `canvas_id`), plus
+  `fullscreen`, `decorations`, `resizable`, `vsync`, `redraw`, `continuous`, `canvas_id`), plus
   `config = expr` as an escape hatch and `gpu = expr`.
 - Nothing is lost: more windows via `w.app().create_window(…)`; the app still
   exits when the last window closes. Apps that start from several equal windows
