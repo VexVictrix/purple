@@ -56,6 +56,9 @@ Purple::run(|app| {
 - `w` is a setup handle: it creates vars (`w.var`), registers listeners (`w.on`),
   and gives access to the GPU, config and size.
 - Window creation stays synchronous: `create_window` returns `Result<WindowId>`.
+- `AppContext` is a shared view (`&AppContext`): its methods take `&self` (queues use
+  interior mutability), so `ctx.app()` and `ctx.window()` don't borrow the whole
+  context and can appear in an expression that reads `ctx[var]`.
 
 ## Window variables (`Var<T>`)
 

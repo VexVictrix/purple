@@ -176,11 +176,11 @@ impl WindowState {
 
 	/// Run the window's initializer: it creates vars and adds listeners.
 	/// A panic in it is returned as an error (the window is then dropped).
-	pub(crate) fn initialize(&mut self, app: &mut AppContext, init: impl FnOnce(&mut WindowSetup)) -> Result<()> {
+	pub(crate) fn initialize(&mut self, app: &AppContext, init: impl FnOnce(&mut WindowSetup)) -> Result<()> {
 		let mut setup = WindowSetup {
 			on: &mut self.on,
 			vars: &mut self.vars,
-			app: app.reborrow(),
+			app: *app,
 			id: self.id,
 			window: &self.window,
 			size: self.canvas.size(),
@@ -195,7 +195,7 @@ impl WindowState {
 	}
 
 	/// Handle one input. Returns `true` if the window should close.
-	pub(crate) fn event(&mut self, app: &mut AppContext, input: WindowInput) -> bool {
+	pub(crate) fn event(&mut self, app: &AppContext, input: WindowInput) -> bool {
 		let mut flags = CallbackFlags::default();
 		let flags = &mut flags;
 		match input {
@@ -267,7 +267,7 @@ impl WindowState {
 	}
 
 	/// Reconfigure the surface and resize the canvas, right away.
-	fn resize(&mut self, app: &mut AppContext, width: u32, height: u32, flags: &mut CallbackFlags) {
+	fn resize(&mut self, app: &AppContext, width: u32, height: u32, flags: &mut CallbackFlags) {
 		let (width, height) = (width.max(1), height.max(1));
 		if (width, height) == (self.surface_config.width, self.surface_config.height) {
 			return;
@@ -296,7 +296,7 @@ impl WindowState {
 	}
 
 	/// Fire `frame`, then flush the canvas and show it.
-	fn frame(&mut self, app: &mut AppContext, flags: &mut CallbackFlags) {
+	fn frame(&mut self, app: &AppContext, flags: &mut CallbackFlags) {
 		let now = Instant::now();
 		let delta = now.duration_since(self.last_frame).as_secs_f64();
 		self.last_frame = now;
@@ -379,7 +379,7 @@ impl WindowState {
 
 	/// Fire the `message::<T>()` event with a message sent to this window.
 	/// Returns `true` if the window should close.
-	pub(crate) fn deliver<T: 'static>(&mut self, app: &mut AppContext, payload: Payload) -> bool {
+	pub(crate) fn deliver<T: 'static>(&mut self, app: &AppContext, payload: Payload) -> bool {
 		let message = payload
 			.downcast::<T>()
 			.expect("an envelope's deliver function matches its payload's type");
@@ -406,7 +406,7 @@ impl WindowState {
 	/// not on the web, where a panic aborts.)
 	fn fire<F: ?Sized>(
 		&mut self,
-		app: &mut AppContext,
+		app: &AppContext,
 		delta: f64,
 		flags: &mut CallbackFlags,
 		event: fn(&mut WindowEvents) -> &mut Event<F>,
@@ -418,7 +418,7 @@ impl WindowState {
 			input: &self.input,
 			vars: &mut self.vars,
 			on: &mut self.on,
-			app: app.reborrow(),
+			app: *app,
 			id: self.id,
 			window: &self.window,
 			delta,

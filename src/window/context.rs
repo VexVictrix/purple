@@ -1,3 +1,4 @@
+use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 
 use winit::event_loop::ActiveEventLoop;
@@ -17,27 +18,31 @@ use crate::prim::Dimensions;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct WindowId(pub(crate) u64);
 
-/// App-wide state that outlives callbacks. [`AppContext`] is a view of it
-/// handed to each callback.
+/// App-wide state that outlives callbacks. [`AppContext`] is a shared view
+/// of it handed to each callback; the queues use interior mutability, so
+/// callbacks only need `&AppContext`. That keeps `ctx.app()` and
+/// `ctx.window()` from borrowing the whole context: their arguments can read
+/// `ctx.vars` (e.g. `ctx.window().send(Score(ctx[hits]))`). No `RefCell`
+/// borrow is held while user code runs.
 pub(crate) struct AppState {
 	pub(crate) gpu: Gpu,
-	next_id: u64,
+	next_id: Cell<u64>,
 	/// Windows that are open (including ones opened during this callback).
-	pub(crate) live: HashSet<WindowId>,
+	pub(crate) live: RefCell<HashSet<WindowId>>,
 	/// Opened during the current callback; the runner takes them over after it.
-	pub(crate) opened: Vec<WindowState>,
+	pub(crate) opened: RefCell<Vec<WindowState>>,
 	/// Applied by the runner after the current callback, in order.
-	pub(crate) commands: Vec<Command>,
+	pub(crate) commands: RefCell<Vec<Command>>,
 }
 
 impl AppState {
 	pub(crate) fn new(gpu: Gpu) -> Self {
 		Self {
 			gpu,
-			next_id: 0,
-			live: HashSet::new(),
-			opened: Vec::new(),
-			commands: Vec::new(),
+			next_id: Cell::new(0),
+			live: RefCell::default(),
+			opened: RefCell::default(),
+			commands: RefCell::default(),
 		}
 	}
 }
@@ -53,7 +58,7 @@ pub(crate) enum Command {
 /// so the window can fire the matching event.
 pub(crate) struct Envelope {
 	pub(crate) payload: Payload,
-	pub(crate) deliver: fn(&mut WindowState, &mut AppContext, Payload) -> bool,
+	pub(crate) deliver: fn(&mut WindowState, &AppContext, Payload) -> bool,
 }
 
 /// A message's value, type-erased. `Send` where windows have their own
@@ -77,20 +82,13 @@ pub(crate) enum Setting {
 
 /// App-wide access during a callback: the GPU, opening and changing
 /// windows, quitting. No window is special; each one is opened through this.
+#[derive(Clone, Copy)]
 pub struct AppContext<'a> {
 	pub(crate) event_loop: &'a ActiveEventLoop,
-	pub(crate) state: &'a mut AppState,
+	pub(crate) state: &'a AppState,
 }
 
 impl AppContext<'_> {
-	/// A shorter-lived copy of this view, to hand on to another callback.
-	pub(crate) fn reborrow(&mut self) -> AppContext<'_> {
-		AppContext {
-			event_loop: self.event_loop,
-			state: &mut *self.state,
-		}
-	}
-
 	pub fn gpu(&self) -> &Gpu {
 		&self.state.gpu
 	}
@@ -111,24 +109,26 @@ impl AppContext<'_> {
 	/// `init` must be `Send` where windows run on their own threads (see
 	/// [`MaybeSend`]); what it creates, like vars and listeners, needn't be.
 	pub fn create_window(
-		&mut self,
+		&self,
 		config: WindowConfig,
 		init: impl FnOnce(&mut WindowSetup) + MaybeSend + 'static,
 	) -> Result<WindowId> {
-		let id = WindowId(self.state.next_id);
+		// Taken before `init` runs, which may open windows itself. An id of a
+		// window that failed to open is simply never used.
+		let id = WindowId(self.state.next_id.get());
+		self.state.next_id.set(id.0 + 1);
 		let mut window = WindowState::open(self.event_loop, &self.state.gpu, id, config)?;
 		window.initialize(self, init)?;
-		self.state.next_id += 1;
-		self.state.live.insert(id);
-		self.state.opened.push(window);
+		self.state.live.borrow_mut().insert(id);
+		self.state.opened.borrow_mut().push(window);
 		Ok(id)
 	}
 
 	/// Change or close a window. Changes apply after the current callback.
 	/// Does nothing for a window that isn't open.
-	pub fn window(&mut self, id: WindowId) -> WindowRef<'_> {
+	pub fn window(&self, id: WindowId) -> WindowRef<'_> {
 		WindowRef {
-			commands: &mut self.state.commands,
+			commands: &self.state.commands,
 			id,
 		}
 	}
@@ -136,19 +136,19 @@ impl AppContext<'_> {
 	/// Whether window `id` is open. A window closed during this callback
 	/// still counts as open until the callback returns.
 	pub fn is_open(&self, id: WindowId) -> bool {
-		self.state.live.contains(&id)
+		self.state.live.borrow().contains(&id)
 	}
 
 	/// Close every window and stop the app (after the current callback).
-	pub fn exit(&mut self) {
-		self.state.commands.push(Command::Exit);
+	pub fn exit(&self) {
+		self.state.commands.borrow_mut().push(Command::Exit);
 	}
 }
 
 /// Changes to one window, queued until the current callback returns.
 /// Methods chain: `app.window(id).set_title("Paused").set_size(640, 480);`
 pub struct WindowRef<'a> {
-	commands: &'a mut Vec<Command>,
+	commands: &'a RefCell<Vec<Command>>,
 	id: WindowId,
 }
 
@@ -158,7 +158,7 @@ impl WindowRef<'_> {
 	}
 
 	fn set(&mut self, setting: Setting) -> &mut Self {
-		self.commands.push(Command::Set(self.id, setting));
+		self.commands.borrow_mut().push(Command::Set(self.id, setting));
 		self
 	}
 
@@ -208,7 +208,7 @@ impl WindowRef<'_> {
 	}
 
 	pub fn close(&mut self) {
-		self.commands.push(Command::Close(self.id));
+		self.commands.borrow_mut().push(Command::Close(self.id));
 	}
 
 	/// Send `message` to the window: its [`message::<T>()`](super::WindowEvents::message)
@@ -220,7 +220,7 @@ impl WindowRef<'_> {
 			payload: Box::new(message),
 			deliver: WindowState::deliver::<T>,
 		};
-		self.commands.push(Command::Send(self.id, envelope));
+		self.commands.borrow_mut().push(Command::Send(self.id, envelope));
 		self
 	}
 }
@@ -288,14 +288,13 @@ impl<'a> WindowSetup<'a> {
 	}
 
 	/// App-wide access: open and change windows, or quit.
-	pub fn app(&mut self) -> &mut AppContext<'a> {
-		&mut self.app
+	pub fn app(&self) -> &AppContext<'a> {
+		&self.app
 	}
 
 	/// Change this window (applied after the current callback).
-	pub fn window(&mut self) -> WindowRef<'_> {
-		let id = self.id;
-		self.app.window(id)
+	pub fn window(&self) -> WindowRef<'_> {
+		self.app.window(self.id)
 	}
 }
 
@@ -333,9 +332,8 @@ impl<'a> WindowContext<'a> {
 	}
 
 	/// Change this window (applied after the current callback).
-	pub fn window(&mut self) -> WindowRef<'_> {
-		let id = self.id;
-		self.app.window(id)
+	pub fn window(&self) -> WindowRef<'_> {
+		self.app.window(self.id)
 	}
 
 	/// Inner size in physical pixels (the canvas size).
@@ -363,13 +361,13 @@ impl<'a> WindowContext<'a> {
 	}
 
 	/// App-wide access: open and change windows, or quit.
-	pub fn app(&mut self) -> &mut AppContext<'a> {
-		&mut self.app
+	pub fn app(&self) -> &AppContext<'a> {
+		&self.app
 	}
 
 	/// Shorthand for `ctx.app().create_window(..)`.
 	pub fn create_window(
-		&mut self,
+		&self,
 		config: WindowConfig,
 		init: impl FnOnce(&mut WindowSetup) + MaybeSend + 'static,
 	) -> Result<WindowId> {

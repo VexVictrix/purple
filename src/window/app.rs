@@ -22,12 +22,12 @@ impl Purple {
 	///
 	/// On native this returns when the app exits. On the web it returns
 	/// immediately and the browser drives the app.
-	pub fn run(init: impl FnOnce(&mut AppContext) + 'static) -> Result<()> {
+	pub fn run(init: impl FnOnce(&AppContext) + 'static) -> Result<()> {
 		Self::run_with(GpuOptions::default(), init)
 	}
 
 	/// [`Purple::run`] with GPU options, e.g. `GpuOptions::default().force_webgl()`.
-	pub fn run_with(options: GpuOptions, init: impl FnOnce(&mut AppContext) + 'static) -> Result<()> {
+	pub fn run_with(options: GpuOptions, init: impl FnOnce(&AppContext) + 'static) -> Result<()> {
 		let event_loop = EventLoop::<GpuReady>::with_user_event()
 			.build()
 			.map_err(|e| Error::EventLoop(e.to_string()))?;
@@ -62,7 +62,7 @@ impl Purple {
 /// The GPU finished initializing (sent on the web; native blocks instead).
 pub(crate) struct GpuReady(Result<Gpu>);
 
-type InitFn = Box<dyn FnOnce(&mut AppContext)>;
+type InitFn = Box<dyn FnOnce(&AppContext)>;
 
 struct Runner {
 	gpu_options: Option<GpuOptions>,
@@ -104,8 +104,8 @@ impl ApplicationHandler<GpuReady> for Runner {
 		let (Some(state), Some(window)) = (self.state.as_mut(), self.windows.get_mut(&id)) else {
 			return;
 		};
-		let mut app = AppContext { event_loop, state };
-		if window.event(&mut app, input) {
+		let app = AppContext { event_loop, state };
+		if window.event(&app, input) {
 			self.close(id);
 		}
 		self.after_callback(event_loop);
@@ -141,7 +141,7 @@ impl Runner {
 		};
 		let state = self.state.insert(AppState::new(gpu));
 		if let Some(init) = self.init.take() {
-			init(&mut AppContext { event_loop, state });
+			init(&AppContext { event_loop, state });
 		}
 		self.after_callback(event_loop);
 	}
@@ -151,7 +151,7 @@ impl Runner {
 			self.by_winit.remove(&window.window.id());
 		}
 		if let Some(state) = self.state.as_mut() {
-			state.live.remove(&id);
+			state.live.get_mut().remove(&id);
 		}
 	}
 
@@ -162,8 +162,8 @@ impl Runner {
 		// (or open windows), so keep going until nothing is left.
 		loop {
 			let Some(state) = self.state.as_mut() else { return };
-			let opened = std::mem::take(&mut state.opened);
-			let commands = std::mem::take(&mut state.commands);
+			let opened = std::mem::take(state.opened.get_mut());
+			let commands = std::mem::take(state.commands.get_mut());
 			if opened.is_empty() && commands.is_empty() {
 				break;
 			}
@@ -196,8 +196,8 @@ impl Runner {
 					let (Some(window), Some(state)) = (self.windows.get_mut(&id), self.state.as_mut()) else {
 						continue;
 					};
-					let mut app = AppContext { event_loop, state };
-					if (envelope.deliver)(window, &mut app, envelope.payload) {
+					let app = AppContext { event_loop, state };
+					if (envelope.deliver)(window, &app, envelope.payload) {
 						self.close(id);
 					}
 				}
