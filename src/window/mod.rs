@@ -16,6 +16,7 @@ pub mod listeners;
 mod pacing;
 mod present;
 mod state;
+pub mod vars;
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
 mod web;
 
@@ -26,3 +27,4 @@ pub use event::{Key, LogicalKey, Modifiers, MouseButton, NamedKey};
 pub use input::{ButtonState, Input};
 pub use listeners::{Event, IntoListen, Listen, Subscription};
 pub use pacing::Redraw;
+pub use vars::{Var, Vars};
