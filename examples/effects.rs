@@ -20,9 +20,9 @@ fn effect(uv: vec2f, pixel: vec2f) -> vec4f {
 fn main() {
 	Purple::run(|app| {
 		// Compile WESL to WGSL at runtime. A build.rs with
-		// `wesl::Wesl::build_artifact` works the same way, at compile time.
+		// `CompileResult::write_artifact` works the same way, at compile time.
 		let ripple_wgsl = purple::shader::wesl_compiler("examples/shaders")
-			.compile(&"package::ripple".parse().unwrap())
+			.compile_module(&"package::ripple".parse().unwrap())
 			.unwrap_or_else(|e| panic!("{e}"))
 			.to_string();
 		let ripple = Effect::new(app.gpu(), &ripple_wgsl).unwrap_or_else(|e| panic!("{e}"));

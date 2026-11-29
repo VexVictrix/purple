@@ -19,7 +19,7 @@ const EFFECT_ENTRY: &str = include_str!("../../shaders/effect_entry.wgsl");
 /// `import purple::effect::{source_sample, target_size};`. Usually you
 /// want [`wesl_compiler`], which adds it for you.
 #[cfg(feature = "wesl")]
-pub static WESL_PACKAGE: wesl::CodegenPkg = wesl::CodegenPkg {
+pub static WESL_PACKAGE: wesl::package::StaticPackage = wesl::package::StaticPackage {
 	crate_name: "purple",
 	root: &WESL_ROOT,
 	dependencies: &[],
@@ -31,30 +31,34 @@ pub static WESL_PACKAGE: wesl::CodegenPkg = wesl::CodegenPkg {
 ///
 /// ```ignore
 /// // build.rs (with purple as a build-dependency, features = ["wesl"]):
-/// purple::shader::wesl_compiler("shaders").build_artifact(&"package::my_effect".parse().unwrap(), "my_effect");
+/// purple::shader::wesl_compiler("shaders")
+///     .compile_module(&"package::my_effect".parse().unwrap())
+///     .expect("WESL error")
+///     .write_artifact("my_effect");
 /// // then: Effect::new(&gpu, include_str!(concat!(env!("OUT_DIR"), "/my_effect.wgsl")))
 ///
 /// // or at runtime (native):
 /// let wgsl = purple::shader::wesl_compiler("shaders")
-///     .compile(&"package::my_effect".parse().unwrap())?
+///     .compile_module(&"package::my_effect".parse().unwrap())?
 ///     .to_string();
 /// ```
 #[cfg(feature = "wesl")]
-pub fn wesl_compiler(dir: impl AsRef<std::path::Path>) -> wesl::Wesl<wesl::StandardResolver> {
-	let mut compiler = wesl::Wesl::new(dir);
-	compiler
-		.add_package(&WESL_PACKAGE)
-		.keep_declarations(vec!["effect".into()]);
+pub fn wesl_compiler(dir: impl AsRef<std::path::Path>) -> wesl::Compiler<wesl::resolver::StandardResolver> {
+	let mut resolver = wesl::resolver::StandardResolver::new(dir);
+	resolver.add_package(&WESL_PACKAGE);
+	let mut compiler = wesl::Compiler::default().with_resolver(resolver);
+	compiler.options.keep = Some(vec!["effect".into()]);
 	compiler
 }
 
 #[cfg(feature = "wesl")]
-static WESL_ROOT: wesl::CodegenModule = wesl::CodegenModule {
+static WESL_ROOT: wesl::package::StaticPackageModule = wesl::package::StaticPackageModule {
 	name: "purple",
 	source: "",
-	submodules: &[&wesl::CodegenModule {
+	submodules: &[&wesl::package::StaticPackageModule {
 		name: "effect",
-		source: EFFECT_API,
+		// EFFECT_API with its functions marked `public` (made by build.rs).
+		source: include_str!(concat!(env!("OUT_DIR"), "/effect_api.wesl")),
 		submodules: &[],
 	}],
 };

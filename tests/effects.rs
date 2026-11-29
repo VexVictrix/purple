@@ -159,7 +159,7 @@ fn shader_mistakes_are_errors_not_panics() {
 fn wesl_effects_import_purples_api() {
 	let gpu = gpu();
 	let wgsl = purple::shader::wesl_compiler("tests/shaders")
-		.compile(&"package::invert".parse().unwrap())
+		.compile_module(&"package::invert".parse().unwrap())
 		.unwrap_or_else(|e| panic!("{e}"))
 		.to_string();
 	let invert = Effect::new(&gpu, &wgsl).unwrap_or_else(|e| panic!("{e}"));
