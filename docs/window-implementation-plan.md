@@ -104,25 +104,35 @@ Goal: `create_window` returns an id, and any window can be changed at runtime.
   example are CPU-bound at ~17 fps, the same as before this phase.
 
 ## Phase 4 — winit out of the public API + keyboard layouts (2.4, D7, 2.9)
-- [ ] `convert.rs`: the only file that turns winit events into purple types.
-- [ ] Own types in `event.rs`: `Key` (physical, mirrors winit's `KeyCode`, generated with a
-      macro in `convert.rs` so it stays complete), `LogicalKey { Character(String), Named(NamedKey) }`,
-      `Modifiers`, `MouseButton`, `ScrollDelta { Lines(Vec2), Pixels(Vec2) }`.
-- [ ] **Keyboard layouts:** `Input` tracks both
+- [x] `convert.rs`: the only file that turns winit events into purple types (with
+      `keys.rs` for the key enums).
+- [x] Own types in `event.rs`: `Key` (physical, 194 keys) and `NamedKey` (306 keys), both
+      mirroring winit 0.30 and generated into `keys.rs` with a macro that also writes the
+      conversions; keys winit adds later map to `Unidentified` until regenerated.
+      `LogicalKey { Character(String), Named(NamedKey), Dead(Option<char>), Unidentified }`,
+      `Modifiers { shift, ctrl, alt, logo }`, `MouseButton`; `KeyEvent` and `ScrollDelta`
+      stay crate-private for now.
+- [x] **Keyboard layouts:** `Input` tracks both
       - `key(Key)`, the physical position (WASD works on AZERTY), and
-      - `logical(LogicalKey)` / `char_pressed('z')`, what the layout produces (shortcuts
-        like Ctrl+Z land on the right key on any layout). Uses winit's
-        `key_without_modifiers` where the platform has it, so Shift doesn't change the key.
+      - `char('z')` / `named(NamedKey::Enter)` / `logical(&LogicalKey)`, what the layout
+        produces. Uses winit's `key_without_modifiers` on Windows, macOS and Linux/BSD, so
+        Shift doesn't change the key; elsewhere (web, mobile) characters are lowercased.
+        A release always releases the logical key its press pressed, even if the layout
+        or Shift changed in between.
       - `text()` stays the layout- and IME-aware typed text.
-- [ ] `modifiers()` from `ModifiersChanged`.
-- [ ] Scroll: expose `ScrollDelta` as-is instead of the magic `/ 40.0`; keep a
-      `scroll_lines()` helper.
-- [ ] Remove `typed` from mouse buttons.
-- [ ] Replace `winit_window()` with `raw_window_handle()` / `raw_display_handle()` (the
-      `raw-window-handle` traits, not winit types).
-- [ ] **Unit tests** for `Input`: press+release in one frame, focus loss, repeat vs.
-      pressed, physical vs. logical on a simulated AZERTY event, scroll accumulation.
+- [x] `modifiers()` from `ModifiersChanged` (reset on focus loss).
+- [x] Scroll: `scroll_lines()` (wheels) and `scroll_pixels()` (touchpads) kept apart, no
+      magic `/ 40.0`. `scroll()` is gone.
+- [x] `typed` is always `false` for mouse buttons (`ButtonState` is shared with keys).
+- [x] `winit_window()` is gone. `WindowContext` implements `HasWindowHandle` and
+      `HasDisplayHandle` (`purple::wgpu::rwh`), and `window_size()` reports the
+      platform's current inner size.
+- [x] **Unit tests** for `Input`: press+release in one frame, focus loss, repeat vs.
+      pressed, physical vs. logical on a simulated AZERTY key, case, release after the
+      meaning changed, scroll accumulation, text.
 - [ ] Discussion item, not implementation: an event-based model next to polling (Q3).
+- Not tested with a real keyboard: the conversions are thin, but no one has pressed keys
+  on AZERTY or with a dead key yet.
 
 ## Phase 5 — Handler gets the window at creation (2.5, D4)
 Keep `create_window(config, handler)` exactly as is, and add:

@@ -8,7 +8,10 @@
 pub mod app;
 pub mod config;
 pub mod context;
+mod convert;
+pub mod event;
 pub mod input;
+mod keys;
 mod pacing;
 mod present;
 mod state;
@@ -18,5 +21,6 @@ mod web;
 pub use app::Purple;
 pub use config::WindowConfig;
 pub use context::{AppContext, WindowContext, WindowHandler, WindowId, WindowRef};
-pub use input::{ButtonState, Input, KeyCode, MouseButton};
+pub use event::{Key, LogicalKey, Modifiers, MouseButton, NamedKey};
+pub use input::{ButtonState, Input};
 pub use pacing::Redraw;

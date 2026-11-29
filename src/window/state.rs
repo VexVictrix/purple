@@ -19,12 +19,12 @@ use winit::event_loop::ActiveEventLoop;
 use winit::window::{Fullscreen, Window};
 
 use super::context::Setting;
+use super::convert;
 use super::pacing::{self, Instant, PacingState, Redraw, Wake};
 use super::present::Presenter;
 use super::{AppContext, Input, WindowConfig, WindowContext, WindowHandler, WindowId};
 use crate::canvas::Canvas;
 use crate::gpu::Gpu;
-use crate::prim::Point;
 use crate::{Error, Result};
 
 pub(crate) struct WindowState {
@@ -205,11 +205,17 @@ impl WindowState {
 				}
 			}
 			WindowEvent::Focused(focused) => self.input.focus(focused),
-			WindowEvent::CursorMoved { position, .. } => self.input.cursor_moved(Point::new(position.x, position.y)),
+			WindowEvent::CursorMoved { position, .. } => self.input.cursor_moved(convert::point(position)),
 			WindowEvent::CursorLeft { .. } => self.input.cursor_left(),
-			WindowEvent::MouseInput { state, button, .. } => self.input.mouse_input(button, state),
-			WindowEvent::MouseWheel { delta, .. } => self.input.wheel(delta),
-			WindowEvent::KeyboardInput { event, .. } => self.input.keyboard(&event),
+			WindowEvent::MouseInput { state, button, .. } => {
+				let Some(button) = convert::mouse_button(button) else {
+					return false;
+				};
+				self.input.mouse_input(button, convert::pressed(state));
+			}
+			WindowEvent::MouseWheel { delta, .. } => self.input.scroll(convert::scroll(delta)),
+			WindowEvent::KeyboardInput { event, .. } => self.input.keyboard(convert::key_event(&event)),
+			WindowEvent::ModifiersChanged(modifiers) => self.input.set_modifiers(convert::modifiers(&modifiers)),
 			_ => return false,
 		}
 		// Input arrived: an on-demand window should show its effect.

@@ -104,7 +104,7 @@ impl WindowHandler for Demo {
 		let dt = ctx.delta().min(0.1);
 		self.time += dt;
 		let size = ctx.size().to_f64();
-		if ctx.input().key(KeyCode::KeyG).pressed {
+		if ctx.input().key(Key::KeyG).pressed {
 			self.grey = !self.grey;
 		}
 		if ctx.input().mouse_button(MouseButton::Left).pressed {

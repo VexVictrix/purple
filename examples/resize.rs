@@ -79,10 +79,10 @@ impl WindowHandler for ResizeTest {
 		let dt = ctx.delta().min(0.1);
 		self.time += dt;
 
-		if ctx.input().key(KeyCode::Escape).pressed {
+		if ctx.input().key(Key::Escape).pressed {
 			ctx.app().exit();
 		}
-		if ctx.input().key(KeyCode::Space).pressed {
+		if ctx.input().key(Key::Space).pressed {
 			self.auto = !self.auto;
 		}
 		if let Some(limit) = std::env::var("PURPLE_EXIT_AFTER_FRAMES")
@@ -98,7 +98,7 @@ impl WindowHandler for ResizeTest {
 		}
 
 		let canvas_size = ctx.size();
-		let window_size = ctx.winit_window().inner_size();
+		let window_size = ctx.window_size();
 		let mismatch = (canvas_size.width, canvas_size.height) != (window_size.width, window_size.height);
 		if mismatch {
 			self.mismatched_frames += 1;

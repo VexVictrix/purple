@@ -283,8 +283,25 @@ impl<'a> WindowContext<'a> {
 		self.window.set_title(title);
 	}
 
-	/// The winit window, for anything purple doesn't wrap.
-	pub fn winit_window(&self) -> &Window {
-		self.window
+	/// The window's inner size as the platform reports it right now, in
+	/// physical pixels. Usually equal to [`size`](Self::size); after a
+	/// resize the canvas catches up before the next frame.
+	pub fn window_size(&self) -> Dimensions<u32> {
+		let size = self.window.inner_size();
+		Dimensions::new(size.width, size.height)
+	}
+}
+
+/// The native window, for libraries that take a raw window handle.
+impl wgpu::rwh::HasWindowHandle for WindowContext<'_> {
+	fn window_handle(&self) -> Result<wgpu::rwh::WindowHandle<'_>, wgpu::rwh::HandleError> {
+		self.window.window_handle()
+	}
+}
+
+/// The display connection, for libraries that take a raw display handle.
+impl wgpu::rwh::HasDisplayHandle for WindowContext<'_> {
+	fn display_handle(&self) -> Result<wgpu::rwh::DisplayHandle<'_>, wgpu::rwh::HandleError> {
+		self.window.display_handle()
 	}
 }

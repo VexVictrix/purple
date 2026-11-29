@@ -47,10 +47,10 @@ impl Shapes {
 impl WindowHandler for Shapes {
 	fn frame(&mut self, ctx: &mut WindowContext) {
 		exit_after_frames(ctx, &mut self.frames);
-		if ctx.input().key(KeyCode::Escape).pressed {
+		if ctx.input().key(Key::Escape).pressed {
 			ctx.close();
 		}
-		if ctx.input().key(KeyCode::KeyN).pressed
+		if ctx.input().key(Key::KeyN).pressed
 			&& let Err(e) = ctx.create_window(
 				WindowConfig::new()
 					.with_title("purple: another window")
@@ -144,7 +144,7 @@ impl Pixels {
 impl WindowHandler for Pixels {
 	fn frame(&mut self, ctx: &mut WindowContext) {
 		exit_after_frames(ctx, &mut self.frames);
-		if ctx.input().key(KeyCode::Escape).pressed {
+		if ctx.input().key(Key::Escape).pressed {
 			ctx.close();
 		}
 		self.time += ctx.delta();

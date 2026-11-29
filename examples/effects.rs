@@ -74,10 +74,10 @@ impl WindowHandler for Demo {
 			self.center = ((m.x / size.width) as f32, (m.y / size.height) as f32);
 			self.time = 0.0;
 		}
-		if input.key(KeyCode::KeyG).pressed {
+		if input.key(Key::KeyG).pressed {
 			self.use_grey = !self.use_grey;
 		}
-		if input.key(KeyCode::Space).pressed {
+		if input.key(Key::Space).pressed {
 			self.use_ripple = !self.use_ripple;
 		}
 
