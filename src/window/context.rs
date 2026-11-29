@@ -4,7 +4,7 @@ use winit::event_loop::ActiveEventLoop;
 use winit::window::Window;
 
 use super::state::WindowState;
-use super::{Input, WindowConfig};
+use super::{Input, Redraw, WindowConfig};
 use crate::Result;
 use crate::canvas::Canvas;
 use crate::gpu::Gpu;
@@ -54,7 +54,7 @@ pub(crate) enum Setting {
 	Decorations(bool),
 	Resizable(bool),
 	Vsync(bool),
-	Continuous(bool),
+	Redraw(Redraw),
 }
 
 /// App-wide access during a callback: the GPU, opening and changing
@@ -161,10 +161,18 @@ impl WindowRef<'_> {
 		self.set(Setting::Vsync(vsync))
 	}
 
-	/// Redraw every frame, or only on input, resize and
-	/// [`WindowContext::request_redraw`].
+	/// How often the window draws (see [`Redraw`]).
+	pub fn set_redraw(&mut self, redraw: Redraw) -> &mut Self {
+		self.set(Setting::Redraw(redraw))
+	}
+
+	/// Shorthand: `true` for [`Redraw::Continuous`], `false` for [`Redraw::OnDemand`].
 	pub fn set_continuous(&mut self, continuous: bool) -> &mut Self {
-		self.set(Setting::Continuous(continuous))
+		self.set_redraw(if continuous {
+			Redraw::Continuous
+		} else {
+			Redraw::OnDemand
+		})
 	}
 
 	pub fn close(&mut self) {
@@ -264,7 +272,8 @@ impl<'a> WindowContext<'a> {
 		*self.close = true;
 	}
 
-	/// Draw another frame (only needed when the window isn't `continuous`).
+	/// Draw another frame soon. Needed with [`Redraw::OnDemand`] when
+	/// something other than input changed what to show.
 	pub fn request_redraw(&self) {
 		self.window.request_redraw();
 	}

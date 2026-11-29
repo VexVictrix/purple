@@ -13,16 +13,13 @@ use std::panic::{self, AssertUnwindSafe};
 use std::sync::Arc;
 
 use crosslog::prelude::{error, warn};
-#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
-use std::time::Instant;
-#[cfg(all(target_family = "wasm", target_os = "unknown"))]
-use web_time::Instant;
 use winit::dpi::PhysicalSize;
 use winit::event::WindowEvent;
 use winit::event_loop::ActiveEventLoop;
 use winit::window::{Fullscreen, Window};
 
 use super::context::Setting;
+use super::pacing::{self, Instant, PacingState, Redraw, Wake};
 use super::present::Presenter;
 use super::{AppContext, Input, WindowConfig, WindowContext, WindowHandler, WindowId};
 use crate::canvas::Canvas;
@@ -46,8 +43,13 @@ pub(crate) struct WindowState {
 	canvas: Canvas,
 	input: Input,
 	handler: Box<dyn WindowHandler>,
-	continuous: bool,
+	redraw: Redraw,
 	last_frame: Instant,
+	/// The platform says the window can't be seen (`WindowEvent::Occluded`).
+	occluded: bool,
+	/// When to draw next, for [`Wake::At`]; the runner checks it in
+	/// `about_to_wait`.
+	next_frame_at: Option<Instant>,
 }
 
 impl WindowState {
@@ -167,8 +169,10 @@ impl WindowState {
 			canvas,
 			input: Input::default(),
 			handler,
-			continuous: config.continuous,
+			redraw: config.redraw,
 			last_frame: Instant::now(),
+			occluded: false,
+			next_frame_at: None,
 		})
 	}
 
@@ -192,6 +196,14 @@ impl WindowState {
 				self.with_context(app, 0.0, &mut close, |h, ctx| accept = h.close_requested(ctx));
 				close |= accept;
 			}
+			WindowEvent::Occluded(occluded) => {
+				self.occluded = occluded;
+				if occluded {
+					self.next_frame_at = None;
+				} else {
+					self.window.request_redraw();
+				}
+			}
 			WindowEvent::Focused(focused) => self.input.focus(focused),
 			WindowEvent::CursorMoved { position, .. } => self.input.cursor_moved(Point::new(position.x, position.y)),
 			WindowEvent::CursorLeft { .. } => self.input.cursor_left(),
@@ -201,7 +213,7 @@ impl WindowState {
 			_ => return false,
 		}
 		// Input arrived: an on-demand window should show its effect.
-		if !self.continuous && !close {
+		if self.redraw == Redraw::OnDemand && !close {
 			self.window.request_redraw();
 		}
 		close
@@ -245,13 +257,42 @@ impl WindowState {
 		if *close {
 			return;
 		}
-		self.present(app.gpu());
-		if self.continuous {
-			self.window.request_redraw();
+		let unavailable = !self.present(app.gpu());
+		self.schedule(unavailable, Instant::now());
+	}
+
+	/// Act on [`pacing::next_frame`] after a frame.
+	fn schedule(&mut self, unavailable: bool, now: Instant) {
+		let state = PacingState {
+			redraw: self.redraw,
+			occluded: self.occluded,
+			unavailable,
+			last_frame: self.last_frame,
+		};
+		self.next_frame_at = None;
+		match pacing::next_frame(state, now) {
+			Wake::Now => self.window.request_redraw(),
+			Wake::At(at) => self.next_frame_at = Some(at),
+			Wake::OnRequest => {}
 		}
 	}
 
-	fn present(&mut self, gpu: &Gpu) {
+	/// If a scheduled frame is due, request it. Returns when the next one
+	/// is due otherwise, for the event loop's wait.
+	pub(crate) fn poll_scheduled(&mut self, now: Instant) -> Option<Instant> {
+		let at = self.next_frame_at?;
+		if at <= now {
+			self.next_frame_at = None;
+			self.window.request_redraw();
+			None
+		} else {
+			Some(at)
+		}
+	}
+
+	/// Flush the canvas and show it. Returns `false` if there was no surface
+	/// texture to show it on (the frame is retried later), `true` otherwise.
+	fn present(&mut self, gpu: &Gpu) -> bool {
 		let frame = match self.surface.get_current_texture() {
 			wgpu::CurrentSurfaceTexture::Success(frame) | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
 			other => {
@@ -260,16 +301,19 @@ impl WindowState {
 					error!("purple: rendering failed: {e}");
 				}
 				match other {
+					// Fixed by reconfiguring: draw again right away.
 					wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
 						gpu.configure_surface(&self.surface, &self.surface_config);
 						self.window.request_redraw();
+						return true;
 					}
 					wgpu::CurrentSurfaceTexture::Validation => {
 						warn!("purple: surface validation error; skipping frame")
 					}
+					// Timed out or occluded.
 					_ => {}
 				}
-				return;
+				return false;
 			}
 		};
 		let view = frame.texture.create_view(&wgpu::TextureViewDescriptor {
@@ -282,6 +326,7 @@ impl WindowState {
 		}
 		self.window.pre_present_notify();
 		gpu.present(frame);
+		true
 	}
 
 	/// Call the handler. If it panics, the panic is logged and the window
@@ -340,7 +385,10 @@ impl WindowState {
 					gpu.configure_surface(&self.surface, &self.surface_config);
 				}
 			}
-			Setting::Continuous(on) => self.continuous = on,
+			Setting::Redraw(redraw) => {
+				self.redraw = redraw;
+				self.next_frame_at = None;
+			}
 		}
 		self.window.request_redraw();
 	}

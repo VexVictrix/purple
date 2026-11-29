@@ -1,3 +1,4 @@
+use super::Redraw;
 use crate::prim::Dimensions;
 
 /// How a window is created. Sizes are physical pixels.
@@ -11,9 +12,8 @@ pub struct WindowConfig {
 	pub resizable: bool,
 	/// Wait for the display's refresh before showing a frame (no tearing).
 	pub vsync: bool,
-	/// Redraw every frame (games, animation). When false, the window only
-	/// redraws on input, resize, or [`WindowContext::request_redraw`](super::WindowContext::request_redraw).
-	pub continuous: bool,
+	/// How often the window draws. Default: [`Redraw::Continuous`].
+	pub redraw: Redraw,
 	/// Web only: id of an existing `<canvas>` to use instead of appending a new one.
 	pub canvas_id: Option<String>,
 }
@@ -58,9 +58,18 @@ impl WindowConfig {
 		self
 	}
 
-	pub fn with_continuous(mut self, continuous: bool) -> Self {
-		self.continuous = continuous;
+	pub fn with_redraw(mut self, redraw: Redraw) -> Self {
+		self.redraw = redraw;
 		self
+	}
+
+	/// Shorthand: `true` for [`Redraw::Continuous`], `false` for [`Redraw::OnDemand`].
+	pub fn with_continuous(self, continuous: bool) -> Self {
+		self.with_redraw(if continuous {
+			Redraw::Continuous
+		} else {
+			Redraw::OnDemand
+		})
 	}
 
 	pub fn with_canvas_id(mut self, canvas_id: impl Into<String>) -> Self {
@@ -79,7 +88,7 @@ impl Default for WindowConfig {
 			decorations: true,
 			resizable: true,
 			vsync: true,
-			continuous: true,
+			redraw: Redraw::Continuous,
 			canvas_id: None,
 		}
 	}

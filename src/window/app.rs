@@ -6,6 +6,7 @@ use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 
 use super::context::{AppState, Command};
+use super::pacing::Instant;
 use super::state::WindowState;
 use super::{AppContext, WindowId};
 use crate::gpu::{Gpu, GpuOptions};
@@ -104,6 +105,18 @@ impl ApplicationHandler<GpuReady> for Runner {
 			self.close(id);
 		}
 		self.after_callback(event_loop);
+	}
+
+	/// Request frames that are due and sleep until the next scheduled one
+	/// (windows with [`Redraw::TargetFps`](super::Redraw::TargetFps), or
+	/// retrying after the surface was unavailable).
+	fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+		let now = Instant::now();
+		let next = self.windows.values_mut().filter_map(|w| w.poll_scheduled(now)).min();
+		event_loop.set_control_flow(match next {
+			Some(at) => ControlFlow::WaitUntil(at),
+			None => ControlFlow::Wait,
+		});
 	}
 
 	fn exiting(&mut self, _event_loop: &ActiveEventLoop) {

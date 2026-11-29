@@ -87,15 +87,21 @@ Goal: `create_window` returns an id, and any window can be changed at runtime.
 - [x] Restore the full WebGL2 "only one window" message.
 
 ## Phase 3 — Explicit frame pacing (2.7, D6)
-- [ ] `enum Redraw { OnDemand, Continuous, TargetFps(f64) }` in `config.rs`, replacing
-      `continuous: bool`. Keep `with_continuous(bool)` as a shorthand.
-- [ ] One pure function `fn next_frame(redraw, vsync, last_frame, occluded, now) -> Wake`
-      (`Wake::Now | At(Instant) | OnRequest`), with **unit tests**.
-- [ ] Runner: in `about_to_wait`, request redraws for windows that are due and set
-      `ControlFlow::WaitUntil(earliest)` for `TargetFps`. No busy loops, no sleeps.
-- [ ] Handle `WindowEvent::Occluded(true)` and acquire results `Timeout/Occluded`: stop
-      requesting frames until the window is visible again. This replaces the old 8 ms sleep.
-- [ ] `ctx.request_redraw()` keeps working for `OnDemand`.
+- [x] `enum Redraw { OnDemand, Continuous, TargetFps(f64) }` (in `pacing.rs`, exported
+      from `window`), replacing `continuous: bool`. `with_continuous(bool)` and
+      `set_continuous(bool)` stay as shorthands; `with_redraw` / `set_redraw` are new.
+- [x] One pure function `pacing::next_frame(PacingState, now) -> Wake`
+      (`Wake::Now | At(Instant) | OnRequest`), with **unit tests**. Vsync turned out not
+      to matter for the decision, so it isn't an input.
+- [x] Runner: `about_to_wait` requests redraws for windows that are due and sets
+      `ControlFlow::WaitUntil(earliest)`, otherwise `Wait`. No busy loops, no sleeps.
+- [x] `WindowEvent::Occluded(true)`: no frames until `Occluded(false)`. Acquire results
+      `Timeout`/`Occluded`/`Validation`: retry after `UNAVAILABLE_RETRY` (100 ms), since
+      those come with no "visible again" signal. This replaces the old 8 ms sleep.
+- [x] `ctx.request_redraw()` keeps working in every mode.
+- Measured (resize example): release build, continuous ~139 fps (display refresh),
+  `--no-vsync` ~155 fps, `--fps 30` 30.1 fps, `--fps 10` 10.0 fps. Debug builds of that
+  example are CPU-bound at ~17 fps, the same as before this phase.
 
 ## Phase 4 — winit out of the public API + keyboard layouts (2.4, D7, 2.9)
 - [ ] `convert.rs`: the only file that turns winit events into purple types.

@@ -13,7 +13,8 @@
 //!   red if they disagree during a frame.
 //!
 //! Keys: Space = toggle automatic resizing, Esc = quit.
-//! Args: `--on-demand` (redraw only on input/resize), `--no-vsync`.
+//! Args: `--on-demand` (redraw only on input/resize), `--fps N` (at most N
+//!       frames per second), `--no-vsync`.
 //! Env:  `PURPLE_EXIT_AFTER_FRAMES=n` quits after n frames (with `--auto`
 //!       to start with automatic resizing on).
 //!
@@ -27,11 +28,21 @@ use purple::prelude::*;
 fn main() {
 	let args: Vec<String> = std::env::args().collect();
 	let has = |flag: &str| args.iter().any(|a| a == flag);
+	let fps = args
+		.iter()
+		.position(|a| a == "--fps")
+		.and_then(|i| args.get(i + 1))
+		.map(|v| v.parse::<f64>().expect("--fps takes a number"));
+	let redraw = match fps {
+		Some(fps) => Redraw::TargetFps(fps),
+		None if has("--on-demand") => Redraw::OnDemand,
+		None => Redraw::Continuous,
+	};
 	let config = WindowConfig::new()
 		.with_title("purple: resize test (Space = auto-resize, Esc = quit)")
 		.with_size(800, 600)
 		.with_min_size(64, 64)
-		.with_continuous(!has("--on-demand"))
+		.with_redraw(redraw)
 		.with_vsync(!has("--no-vsync"));
 	let test = ResizeTest {
 		auto: has("--auto"),
