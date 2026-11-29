@@ -23,7 +23,6 @@
 //! ```
 
 use purple::prelude::*;
-use winit::dpi::PhysicalSize;
 
 fn main() {
 	let args: Vec<String> = std::env::args().collect();
@@ -38,7 +37,10 @@ fn main() {
 		auto: has("--auto"),
 		..Default::default()
 	};
-	Purple::run(move |app| app.create_window(config, test)).unwrap();
+	Purple::run(move |app| {
+		app.create_window(config, test).expect("could not open the window");
+	})
+	.unwrap();
 }
 
 #[derive(Default)]
@@ -55,7 +57,10 @@ impl WindowHandler for ResizeTest {
 	fn resized(&mut self, ctx: &mut WindowContext) {
 		self.resizes += 1;
 		let size = ctx.size();
-		println!("resize #{:<5} frame {:<6} -> {}x{}", self.resizes, self.frames, size.width, size.height);
+		println!(
+			"resize #{:<5} frame {:<6} -> {}x{}",
+			self.resizes, self.frames, size.width, size.height
+		);
 	}
 
 	fn frame(&mut self, ctx: &mut WindowContext) {
@@ -99,7 +104,7 @@ impl WindowHandler for ResizeTest {
 			let t = self.auto_time;
 			let w = 500.0 + 300.0 * (t * 1.3).sin();
 			let h = 400.0 + 200.0 * (t * 1.9).cos();
-			let _ = ctx.winit_window().request_inner_size(PhysicalSize::new(w as u32, h as u32));
+			ctx.window().set_size(w as u32, h as u32);
 		}
 
 		let info = format!(
@@ -118,7 +123,11 @@ impl WindowHandler for ResizeTest {
 		let (w, h) = (canvas_size.width as f64, canvas_size.height as f64);
 		let id = Affine::IDENTITY;
 		let canvas = ctx.canvas();
-		canvas.clear(if mismatch { Color::rgb(160, 0, 0) } else { Color::rgb(24, 16, 36) });
+		canvas.clear(if mismatch {
+			Color::rgb(160, 0, 0)
+		} else {
+			Color::rgb(24, 16, 36)
+		});
 
 		// Grid every 50 px from the top-left.
 		let grid = Color::rgb(50, 40, 70);

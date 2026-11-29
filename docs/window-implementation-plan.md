@@ -43,17 +43,17 @@ threaded mode either:
 ---
 
 ## Phase 0 — Baseline (small)
-- [ ] Commit the minimal module + resize example as the starting point.
-- [ ] README: drop the "each window on its own thread" claim; mark `threads` as
+- [x] Commit the minimal module + resize example as the starting point.
+- [x] README: drop the "each window on its own thread" claim; mark `threads` as
       "currently ignored".
-- [ ] Doc comments in `state.rs` recording *why* each resize rule exists (resize right away,
+- [x] Doc comments in `state.rs` recording *why* each resize rule exists (resize right away,
       check `inner_size()` before each frame, skip same-size).
 
 ## Phase 1 — Window identity & runtime control (2.6, D3, D2)
 Goal: `create_window` returns an id, and any window can be changed at runtime.
 
-- [ ] `WindowId` (purple's own: a `u64` from a counter in the runner, not a global).
-- [ ] **Synchronous creation:** `create_window(config, handler) -> Result<WindowId>`.
+- [x] `WindowId` (purple's own: a `u64` from a counter in the runner, not a global).
+- [x] **Synchronous creation:** `create_window(config, handler) -> Result<WindowId>`.
       Every callback where a handler can call it (init, frame, events) runs inside a winit
       callback that has an `&ActiveEventLoop`, and `ActiveEventLoop::create_window` returns
       its `Result` right away. So the OS window, surface and canvas are created during
@@ -64,23 +64,23 @@ Goal: `create_window` returns an id, and any window can be changed at runtime.
       - New windows go into `opened`, and the runner moves them into its map after the
         callback, because the map is borrowed while a window's own handler runs. No events
         can reach a window before then, since we're still inside the callback.
-- [ ] Command queue for everything else: `Close(id)`, `Exit`, `Set(id, Setting)`. Applied
+- [x] Command queue for everything else: `Close(id)`, `Exit`, `Set(id, Setting)`. Applied
       by the runner after each callback, so every path (from `init`, from a window, from
       another window) behaves the same. This is the "unified API" (D2). One `AppContext`
       type, one meaning.
-- [ ] `app.is_open(id) -> bool`, for windows that closed later (user closed it, or its
+- [x] `app.is_open(id) -> bool`, for windows that closed later (user closed it, or its
       handler panicked).
-- [ ] `app.window(id) -> WindowRef<'_>`, a thin builder that pushes commands:
+- [x] `app.window(id) -> WindowRef<'_>`, a thin builder that pushes commands:
       `set_title`, `set_size` (request), `set_min_size`, `set_fullscreen`,
       `set_decorations`, `set_resizable`, `set_vsync` (reconfigures the present mode),
-      `set_redraw` (Phase 3), `close`.
-- [ ] `ctx.id()` and `ctx.window()` as shorthand for the current window.
-- [ ] Update the resize example to use `ctx.window().set_size(..)` instead of
+      `set_continuous` (becomes `set_redraw` in Phase 3), `close`.
+- [x] `ctx.id()` and `ctx.window()` as shorthand for the current window.
+- [x] Update the resize example to use `ctx.window().set_size(..)` instead of
       `winit_window().request_inner_size(..)`. Then winit is no longer a dev-dependency.
 
 ## Phase 2 — Errors surfaced, not stashed (2.10, D9)
-- [ ] `run` returns `Err` only for fatal startup failures (no GPU, no event loop).
-- [ ] Window-open failures are already returned by `create_window` (Phase 1). Remove
+- [x] `run` returns `Err` only for fatal startup failures (no GPU, no event loop).
+- [x] Window-open failures are already returned by `create_window` (Phase 1). Remove
       the "stash the first error and return it at exit" path from the runner.
 - [ ] Handler panics: wrap each handler call in `catch_unwind`. A panicking window is
       logged and closed, `is_open(id)` turns false, and the other windows keep running.

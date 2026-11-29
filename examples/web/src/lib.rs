@@ -38,32 +38,34 @@ pub fn start() {
 		app.create_window(
 			WindowConfig::new().with_canvas_id("main").with_size(720, 420),
 			Demo::new(&gpu, backend),
+		)
+		.expect("could not open the main canvas");
+		// WebGL2 can only show one canvas; opening the second then fails
+		// right here, and the page shows just the first.
+		let mut frames = 0u64;
+		let second = app.create_window(
+			WindowConfig::new().with_canvas_id("second").with_size(240, 240),
+			move |ctx: &mut WindowContext| {
+				frames += 1;
+				let c = ctx.canvas();
+				let spin = frames as f64 * 0.04;
+				c.clear(Color::rgb(28, 20, 44));
+				c.fill(
+					&circle_segment(120.0, 110.0, 80.0, 45.0, spin, 4.2),
+					Color::rgb(255, 170, 60),
+					Affine::IDENTITY,
+				);
+				c.text(
+					"second canvas",
+					&TextStyle::new(16.0, Color::WHITE)
+						.with_max_width(240.0)
+						.with_align(Alignment::Center),
+					Affine::IDENTITY.translate(0, 205),
+				);
+			},
 		);
-		if gpu.single_canvas() {
-			web_sys::console::log_1(&"purple: WebGL2 shows one canvas; the second stays empty".into());
-		} else {
-			let mut frames = 0u64;
-			app.create_window(
-				WindowConfig::new().with_canvas_id("second").with_size(240, 240),
-				move |ctx: &mut WindowContext| {
-					frames += 1;
-					let c = ctx.canvas();
-					let spin = frames as f64 * 0.04;
-					c.clear(Color::rgb(28, 20, 44));
-					c.fill(
-						&circle_segment(120.0, 110.0, 80.0, 45.0, spin, 4.2),
-						Color::rgb(255, 170, 60),
-						Affine::IDENTITY,
-					);
-					c.text(
-						"second canvas",
-						&TextStyle::new(16.0, Color::WHITE)
-							.with_max_width(240.0)
-							.with_align(Alignment::Center),
-						Affine::IDENTITY.translate(0, 205),
-					);
-				},
-			);
+		if let Err(e) = second {
+			web_sys::console::log_1(&format!("purple: second canvas stays empty: {e}").into());
 		}
 	})
 	.unwrap();

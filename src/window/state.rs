@@ -1,4 +1,13 @@
 //! One window: its surface, backbuffer canvas, input and handler.
+//!
+//! Resize rules (each one fixed a real bug, keep them):
+//! - A `Resized` event reconfigures the surface and resizes the canvas right
+//!   away, on this thread, so the canvas, surface and window always agree.
+//! - Before every frame the window's `inner_size()` is checked too: when
+//!   `request_inner_size` applies a size immediately (always on Wayland),
+//!   winit sends no `Resized` at all.
+//! - Same-size changes are skipped: Wayland sends them (e.g. on focus
+//!   changes), and reconfiguring a surface waits for the GPU to go idle.
 
 use std::sync::Arc;
 
@@ -12,14 +21,16 @@ use winit::event::WindowEvent;
 use winit::event_loop::ActiveEventLoop;
 use winit::window::{Fullscreen, Window};
 
+use super::context::Setting;
 use super::present::Presenter;
-use super::{AppContext, Input, WindowConfig, WindowContext, WindowHandler};
+use super::{AppContext, Input, WindowConfig, WindowContext, WindowHandler, WindowId};
 use crate::canvas::Canvas;
 use crate::gpu::Gpu;
 use crate::prim::Point;
 use crate::{Error, Result};
 
 pub(crate) struct WindowState {
+	pub(crate) id: WindowId,
 	pub(crate) window: Arc<Window>,
 	surface: wgpu::Surface<'static>,
 	surface_config: wgpu::SurfaceConfiguration,
@@ -42,6 +53,7 @@ impl WindowState {
 	pub(crate) fn open(
 		event_loop: &ActiveEventLoop,
 		gpu: &Gpu,
+		id: WindowId,
 		config: WindowConfig,
 		handler: Box<dyn WindowHandler>,
 	) -> Result<Self> {
@@ -113,11 +125,7 @@ impl WindowState {
 			format,
 			width,
 			height,
-			present_mode: if config.vsync {
-				wgpu::PresentMode::AutoVsync
-			} else {
-				wgpu::PresentMode::AutoNoVsync
-			},
+			present_mode: present_mode(config.vsync),
 			desired_maximum_frame_latency: 2,
 			// Opaque where possible, so the compositor doesn't blend the window.
 			alpha_mode: if caps.alpha_modes.contains(&wgpu::CompositeAlphaMode::Opaque) {
@@ -143,6 +151,7 @@ impl WindowState {
 		window.request_redraw();
 
 		Ok(Self {
+			id,
 			window,
 			surface,
 			surface_config,
@@ -251,7 +260,9 @@ impl WindowState {
 						gpu.configure_surface(&self.surface, &self.surface_config);
 						self.window.request_redraw();
 					}
-					wgpu::CurrentSurfaceTexture::Validation => warn!("purple: surface validation error; skipping frame"),
+					wgpu::CurrentSurfaceTexture::Validation => {
+						warn!("purple: surface validation error; skipping frame")
+					}
 					_ => {}
 				}
 				return;
@@ -277,7 +288,8 @@ impl WindowState {
 		f: impl FnOnce(&mut dyn WindowHandler, &mut WindowContext),
 	) {
 		let mut ctx = WindowContext {
-			app,
+			app: app.reborrow(),
+			id: self.id,
 			window: &self.window,
 			canvas: &mut self.canvas,
 			input: &self.input,
@@ -285,5 +297,40 @@ impl WindowState {
 			close,
 		};
 		f(&mut *self.handler, &mut ctx);
+	}
+
+	/// Apply a change queued through [`WindowRef`](super::WindowRef).
+	pub(crate) fn apply(&mut self, gpu: &Gpu, setting: Setting) {
+		match setting {
+			Setting::Title(title) => self.window.set_title(&title),
+			Setting::Size(width, height) => {
+				// The new size is picked up by `Resized`, or (when applied
+				// immediately, with no event) by the check before the next frame.
+				let _ = self.window.request_inner_size(PhysicalSize::new(width, height));
+			}
+			Setting::MinSize(size) => self
+				.window
+				.set_min_inner_size(size.map(|s| PhysicalSize::new(s.width, s.height))),
+			Setting::Fullscreen(on) => self.window.set_fullscreen(on.then_some(Fullscreen::Borderless(None))),
+			Setting::Decorations(on) => self.window.set_decorations(on),
+			Setting::Resizable(on) => self.window.set_resizable(on),
+			Setting::Vsync(on) => {
+				let mode = present_mode(on);
+				if self.surface_config.present_mode != mode {
+					self.surface_config.present_mode = mode;
+					gpu.configure_surface(&self.surface, &self.surface_config);
+				}
+			}
+			Setting::Continuous(on) => self.continuous = on,
+		}
+		self.window.request_redraw();
+	}
+}
+
+fn present_mode(vsync: bool) -> wgpu::PresentMode {
+	if vsync {
+		wgpu::PresentMode::AutoVsync
+	} else {
+		wgpu::PresentMode::AutoNoVsync
 	}
 }

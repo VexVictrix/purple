@@ -14,12 +14,14 @@ fn main() {
 		app.create_window(
 			WindowConfig::new().with_title("purple: shapes (N = new window, Esc = close)"),
 			Shapes::new(),
-		);
+		)
+		.expect("could not open the shapes window");
 		let pixels = Pixels::new(app.gpu());
 		app.create_window(
 			WindowConfig::new().with_title("purple: pixels").with_size(512, 512),
 			pixels,
-		);
+		)
+		.expect("could not open the pixels window");
 	})
 	.unwrap();
 }
@@ -48,13 +50,14 @@ impl WindowHandler for Shapes {
 		if ctx.input().key(KeyCode::Escape).pressed {
 			ctx.close();
 		}
-		if ctx.input().key(KeyCode::KeyN).pressed {
-			ctx.create_window(
+		if ctx.input().key(KeyCode::KeyN).pressed
+			&& let Err(e) = ctx.create_window(
 				WindowConfig::new()
 					.with_title("purple: another window")
 					.with_size(480, 320),
 				Shapes::new(),
-			);
+			) {
+			eprintln!("could not open another window: {e}");
 		}
 
 		let size = ctx.size().to_f64();

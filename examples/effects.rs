@@ -38,7 +38,8 @@ fn main() {
 				use_grey: false,
 				frames: 0,
 			},
-		);
+		)
+		.expect("could not open the window");
 	})
 	.unwrap();
 }

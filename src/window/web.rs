@@ -42,9 +42,9 @@ pub(crate) fn place_canvas(
 			attrs.with_canvas(Some(canvas))
 		}
 		(None, Some(element)) => {
-			let canvas = element.dyn_into::<web_sys::HtmlCanvasElement>().map_err(|_| {
-				Error::Window(format!("element id=\"{}\" is not a <canvas>", canvas_id.unwrap_or("")))
-			})?;
+			let canvas = element
+				.dyn_into::<web_sys::HtmlCanvasElement>()
+				.map_err(|_| Error::Window(format!("element id=\"{}\" is not a <canvas>", canvas_id.unwrap_or(""))))?;
 			attrs.with_canvas(Some(canvas))
 		}
 		(None, None) => attrs.with_append(true),

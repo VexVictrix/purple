@@ -23,8 +23,8 @@ browser.
 - **Shaders.** Write post-processing effects as a single WGSL or
   [WESL](https://wesl-lang.dev) function, or record raw wgpu passes into any
   canvas.
-- **Windows.** Any number of windows with no "main" one. On native, each
-  window runs on its own thread by default.
+- **Windows.** Any number of windows with no "main" one, all driven from the
+  main thread.
 - **Web.** Uses WebGPU when available and falls back to WebGL2.
 - **Headless.** Everything except windows works without winit, including
   rendering to an image.
@@ -63,11 +63,16 @@ fn main() {
                     Affine::IDENTITY.translate(24, 24),
                 );
             },
-        );
+        )
+        .expect("could not open the window");
     })
     .unwrap();
 }
 ```
+
+`create_window` opens the window right away and returns its `WindowId`, or the
+error if it couldn't be opened. Use the id to change or close the window later:
+`app.window(id).set_title("Paused").set_size(640, 480);`
 
 Without a window:
 
@@ -95,7 +100,7 @@ let pixels = pollster::block_on(canvas.read_pixels())?;
 | Feature | Default | Description |
 |---|---|---|
 | `window` | yes | Windows through winit (`Purple::run`). Without it, purple is headless. |
-| `threads` | yes | Run each window on its own thread (native only; ignored on the web). Window handlers must then be `Send`. |
+| `threads` | yes | Currently ignored: windows run on the main thread while the window module is being rewritten. |
 | `default-font` | yes | Bundle the Inter font (about 300 KB) as the default font. |
 | `wesl` | no | Purple's effect API as a WESL package, plus `shader::wesl_compiler`. |
 | `image` | no | Decode PNG, JPEG and other formats into a `PixelBuffer`. |

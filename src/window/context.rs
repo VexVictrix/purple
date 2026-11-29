@@ -1,41 +1,174 @@
+use std::collections::HashSet;
+
+use winit::event_loop::ActiveEventLoop;
 use winit::window::Window;
 
+use super::state::WindowState;
 use super::{Input, WindowConfig};
+use crate::Result;
 use crate::canvas::Canvas;
 use crate::gpu::Gpu;
 use crate::prim::Dimensions;
 
-/// App-wide state: the GPU, and the ability to open windows or quit.
-pub struct AppContext {
-	gpu: Gpu,
-	pub(crate) pending: Vec<(WindowConfig, Box<dyn WindowHandler>)>,
-	pub(crate) exit: bool,
+/// Identifies a window for as long as the app runs. Ids are never reused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct WindowId(u64);
+
+/// App-wide state that outlives callbacks. [`AppContext`] is a view of it
+/// handed to each callback.
+pub(crate) struct AppState {
+	pub(crate) gpu: Gpu,
+	next_id: u64,
+	/// Windows that are open (including ones opened during this callback).
+	pub(crate) live: HashSet<WindowId>,
+	/// Opened during the current callback; the runner takes them over after it.
+	pub(crate) opened: Vec<WindowState>,
+	/// Applied by the runner after the current callback, in order.
+	pub(crate) commands: Vec<Command>,
 }
 
-impl AppContext {
+impl AppState {
 	pub(crate) fn new(gpu: Gpu) -> Self {
 		Self {
 			gpu,
-			pending: Vec::new(),
-			exit: false,
+			next_id: 0,
+			live: HashSet::new(),
+			opened: Vec::new(),
+			commands: Vec::new(),
+		}
+	}
+}
+
+pub(crate) enum Command {
+	Close(WindowId),
+	Exit,
+	Set(WindowId, Setting),
+}
+
+/// A change to an open window, made after the current callback.
+pub(crate) enum Setting {
+	Title(String),
+	Size(u32, u32),
+	MinSize(Option<Dimensions<u32>>),
+	Fullscreen(bool),
+	Decorations(bool),
+	Resizable(bool),
+	Vsync(bool),
+	Continuous(bool),
+}
+
+/// App-wide access during a callback: the GPU, opening and changing
+/// windows, quitting. No window is special; each one is opened through this.
+pub struct AppContext<'a> {
+	pub(crate) event_loop: &'a ActiveEventLoop,
+	pub(crate) state: &'a mut AppState,
+}
+
+impl AppContext<'_> {
+	/// A shorter-lived copy of this view, to hand on to another callback.
+	pub(crate) fn reborrow(&mut self) -> AppContext<'_> {
+		AppContext {
+			event_loop: self.event_loop,
+			state: &mut *self.state,
 		}
 	}
 
 	pub fn gpu(&self) -> &Gpu {
-		&self.gpu
+		&self.state.gpu
 	}
 
-	/// Open a window. It appears once the current callback returns.
+	/// Open a window now. The window, its surface and canvas exist when
+	/// this returns; the handler's first frame comes after the current
+	/// callback.
 	///
 	/// `handler` is a [`WindowHandler`], or a closure
 	/// `|ctx: &mut WindowContext| { ... }` called every frame.
-	pub fn create_window(&mut self, config: WindowConfig, handler: impl WindowHandler) {
-		self.pending.push((config, Box::new(handler)));
+	pub fn create_window(&mut self, config: WindowConfig, handler: impl WindowHandler) -> Result<WindowId> {
+		let id = WindowId(self.state.next_id);
+		let window = WindowState::open(self.event_loop, &self.state.gpu, id, config, Box::new(handler))?;
+		self.state.next_id += 1;
+		self.state.live.insert(id);
+		self.state.opened.push(window);
+		Ok(id)
 	}
 
-	/// Close every window and stop the app.
+	/// Change or close a window. Changes apply after the current callback.
+	/// Does nothing for a window that isn't open.
+	pub fn window(&mut self, id: WindowId) -> WindowRef<'_> {
+		WindowRef {
+			commands: &mut self.state.commands,
+			id,
+		}
+	}
+
+	/// Whether window `id` is open. A window closed during this callback
+	/// still counts as open until the callback returns.
+	pub fn is_open(&self, id: WindowId) -> bool {
+		self.state.live.contains(&id)
+	}
+
+	/// Close every window and stop the app (after the current callback).
 	pub fn exit(&mut self) {
-		self.exit = true;
+		self.state.commands.push(Command::Exit);
+	}
+}
+
+/// Changes to one window, queued until the current callback returns.
+/// Methods chain: `app.window(id).set_title("Paused").set_size(640, 480);`
+pub struct WindowRef<'a> {
+	commands: &'a mut Vec<Command>,
+	id: WindowId,
+}
+
+impl WindowRef<'_> {
+	pub fn id(&self) -> WindowId {
+		self.id
+	}
+
+	fn set(&mut self, setting: Setting) -> &mut Self {
+		self.commands.push(Command::Set(self.id, setting));
+		self
+	}
+
+	pub fn set_title(&mut self, title: impl Into<String>) -> &mut Self {
+		self.set(Setting::Title(title.into()))
+	}
+
+	/// Ask for a new inner size in physical pixels. The window manager may
+	/// pick a different one (or ignore it, e.g. when tiled); the canvas
+	/// follows whatever size the window ends up with.
+	pub fn set_size(&mut self, width: u32, height: u32) -> &mut Self {
+		self.set(Setting::Size(width, height))
+	}
+
+	pub fn set_min_size(&mut self, size: Option<(u32, u32)>) -> &mut Self {
+		self.set(Setting::MinSize(size.map(|(w, h)| Dimensions::new(w, h))))
+	}
+
+	pub fn set_fullscreen(&mut self, fullscreen: bool) -> &mut Self {
+		self.set(Setting::Fullscreen(fullscreen))
+	}
+
+	pub fn set_decorations(&mut self, decorations: bool) -> &mut Self {
+		self.set(Setting::Decorations(decorations))
+	}
+
+	pub fn set_resizable(&mut self, resizable: bool) -> &mut Self {
+		self.set(Setting::Resizable(resizable))
+	}
+
+	pub fn set_vsync(&mut self, vsync: bool) -> &mut Self {
+		self.set(Setting::Vsync(vsync))
+	}
+
+	/// Redraw every frame, or only on input, resize and
+	/// [`WindowContext::request_redraw`].
+	pub fn set_continuous(&mut self, continuous: bool) -> &mut Self {
+		self.set(Setting::Continuous(continuous))
+	}
+
+	pub fn close(&mut self) {
+		self.commands.push(Command::Close(self.id));
 	}
 }
 
@@ -63,7 +196,8 @@ impl<F: FnMut(&mut WindowContext) + 'static> WindowHandler for F {
 
 /// Everything a window's handler can reach during a callback.
 pub struct WindowContext<'a> {
-	pub(crate) app: &'a mut AppContext,
+	pub(crate) app: AppContext<'a>,
+	pub(crate) id: WindowId,
 	pub(crate) window: &'a Window,
 	pub(crate) canvas: &'a mut Canvas,
 	pub(crate) input: &'a Input,
@@ -71,7 +205,18 @@ pub struct WindowContext<'a> {
 	pub(crate) close: &'a mut bool,
 }
 
-impl WindowContext<'_> {
+impl<'a> WindowContext<'a> {
+	/// This window's id.
+	pub fn id(&self) -> WindowId {
+		self.id
+	}
+
+	/// Change this window (applied after the current callback).
+	pub fn window(&mut self) -> WindowRef<'_> {
+		let id = self.id;
+		self.app.window(id)
+	}
+
 	/// This window's backbuffer, the same size as the window in physical pixels.
 	pub fn canvas(&mut self) -> &mut Canvas {
 		self.canvas
@@ -104,14 +249,14 @@ impl WindowContext<'_> {
 		self.app.gpu()
 	}
 
-	/// App-wide state: open more windows, or quit.
-	pub fn app(&mut self) -> &mut AppContext {
-		self.app
+	/// App-wide access: open and change windows, or quit.
+	pub fn app(&mut self) -> &mut AppContext<'a> {
+		&mut self.app
 	}
 
 	/// Shorthand for `ctx.app().create_window(..)`.
-	pub fn create_window(&mut self, config: WindowConfig, handler: impl WindowHandler) {
-		self.app.create_window(config, handler);
+	pub fn create_window(&mut self, config: WindowConfig, handler: impl WindowHandler) -> Result<WindowId> {
+		self.app.create_window(config, handler)
 	}
 
 	/// Close this window after the current callback.
@@ -124,6 +269,7 @@ impl WindowContext<'_> {
 		self.window.request_redraw();
 	}
 
+	/// Set this window's title right away.
 	pub fn set_title(&self, title: &str) {
 		self.window.set_title(title);
 	}

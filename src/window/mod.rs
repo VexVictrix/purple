@@ -10,11 +10,11 @@ pub mod config;
 pub mod context;
 pub mod input;
 mod present;
+mod state;
 #[cfg(target_arch = "wasm32")]
 mod web;
-mod state;
 
 pub use app::Purple;
 pub use config::WindowConfig;
-pub use context::{AppContext, WindowContext, WindowHandler};
+pub use context::{AppContext, WindowContext, WindowHandler, WindowId, WindowRef};
 pub use input::{ButtonState, Input, KeyCode, MouseButton};

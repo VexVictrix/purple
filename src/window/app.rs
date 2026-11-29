@@ -4,10 +4,10 @@ use crosslog::prelude::error;
 use winit::application::ApplicationHandler;
 use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
-use winit::window::WindowId;
 
-use super::AppContext;
+use super::context::{AppState, Command};
 use super::state::WindowState;
+use super::{AppContext, WindowId};
 use crate::gpu::{Gpu, GpuOptions};
 use crate::{Error, Result};
 
@@ -34,8 +34,9 @@ impl Purple {
 		let mut runner = Runner {
 			gpu_options: Some(options),
 			init: Some(Box::new(init)),
-			app: None,
+			state: None,
 			windows: HashMap::new(),
+			by_winit: HashMap::new(),
 			#[cfg(target_arch = "wasm32")]
 			proxy: event_loop.create_proxy(),
 			error: None,
@@ -65,10 +66,12 @@ struct Runner {
 	gpu_options: Option<GpuOptions>,
 	init: Option<InitFn>,
 	/// `None` until the GPU is ready.
-	app: Option<AppContext>,
+	state: Option<AppState>,
 	windows: HashMap<WindowId, WindowState>,
+	by_winit: HashMap<winit::window::WindowId, WindowId>,
 	#[cfg(target_arch = "wasm32")]
 	proxy: winit::event_loop::EventLoopProxy<GpuReady>,
+	/// A fatal startup error, returned by `run`.
 	error: Option<Error>,
 }
 
@@ -91,12 +94,14 @@ impl ApplicationHandler<GpuReady> for Runner {
 		self.gpu_ready(event_loop, gpu);
 	}
 
-	fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
-		let (Some(app), Some(window)) = (self.app.as_mut(), self.windows.get_mut(&id)) else {
+	fn window_event(&mut self, event_loop: &ActiveEventLoop, id: winit::window::WindowId, event: WindowEvent) {
+		let Some(&id) = self.by_winit.get(&id) else { return };
+		let (Some(state), Some(window)) = (self.state.as_mut(), self.windows.get_mut(&id)) else {
 			return;
 		};
-		if window.event(app, event) {
-			self.windows.remove(&id);
+		let mut app = AppContext { event_loop, state };
+		if window.event(&mut app, event) {
+			self.close(id);
 		}
 		self.after_callback(event_loop);
 	}
@@ -117,30 +122,46 @@ impl Runner {
 				return;
 			}
 		};
-		let mut app = AppContext::new(gpu);
+		let state = self.state.insert(AppState::new(gpu));
 		if let Some(init) = self.init.take() {
-			init(&mut app);
+			init(&mut AppContext { event_loop, state });
 		}
-		self.app = Some(app);
 		self.after_callback(event_loop);
 	}
 
-	/// Open requested windows, and exit when asked to or when none is left.
+	fn close(&mut self, id: WindowId) {
+		if let Some(window) = self.windows.remove(&id) {
+			self.by_winit.remove(&window.window.id());
+		}
+		if let Some(state) = self.state.as_mut() {
+			state.live.remove(&id);
+		}
+	}
+
+	/// Take over windows opened during the callback, apply queued commands,
+	/// and exit when asked to or when no window is left.
 	fn after_callback(&mut self, event_loop: &ActiveEventLoop) {
-		let Some(app) = self.app.as_mut() else { return };
-		for (config, handler) in std::mem::take(&mut app.pending) {
-			match WindowState::open(event_loop, app.gpu(), config, handler) {
-				Ok(window) => {
-					self.windows.insert(window.window.id(), window);
+		let Some(state) = self.state.as_mut() else { return };
+		let opened = std::mem::take(&mut state.opened);
+		let commands = std::mem::take(&mut state.commands);
+		for window in opened {
+			self.by_winit.insert(window.window.id(), window.id);
+			self.windows.insert(window.id, window);
+		}
+		for command in commands {
+			match command {
+				Command::Close(id) => self.close(id),
+				Command::Exit => {
+					for id in self.windows.keys().copied().collect::<Vec<_>>() {
+						self.close(id);
+					}
 				}
-				Err(e) => {
-					error!("purple: {e}");
-					self.error.get_or_insert(e);
+				Command::Set(id, setting) => {
+					if let (Some(window), Some(state)) = (self.windows.get_mut(&id), self.state.as_ref()) {
+						window.apply(&state.gpu, setting);
+					}
 				}
 			}
-		}
-		if std::mem::take(&mut app.exit) {
-			self.windows.clear();
 		}
 		if self.windows.is_empty() {
 			event_loop.exit();
