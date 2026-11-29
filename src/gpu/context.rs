@@ -1,6 +1,5 @@
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
-use std::thread::ThreadId;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use vello_gpu::{Renderer, Resources, TextureBindings, TextureId};
 
@@ -15,7 +14,7 @@ pub const CANVAS_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 
 /// Handle to the GPU shared by every canvas, texture and (later) window.
 ///
-/// Cheap to clone: it is an `Arc` around the device, queue and the one
+/// Cheap to clone: it is an `Arc` around the device, queue and the default
 /// vello renderer. Clone it into whatever needs it.
 #[derive(Clone)]
 pub struct Gpu {
@@ -28,10 +27,8 @@ pub(crate) struct GpuInner {
 	pub(crate) instance: Option<(wgpu::Instance, wgpu::Adapter)>,
 	pub(crate) device: wgpu::Device,
 	pub(crate) queue: wgpu::Queue,
-	/// One vello renderer (with its glyph and image caches) per thread
-	/// that creates canvases, so windows on their own threads don't
-	/// contend over one. Entries die with the last canvas using them.
-	cores: Mutex<Vec<(ThreadId, Weak<Mutex<RenderCore>>)>>,
+	/// The renderer used by [`Gpu::create_canvas`], made on first use.
+	default_core: OnceLock<SharedCore>,
 	/// Every live `Texture`, so any canvas can draw any other. Read-locked
 	/// while rendering, write-locked to add or remove a texture.
 	bindings: RwLock<TextureBindings>,
@@ -44,15 +41,43 @@ pub(crate) struct GpuInner {
 	web_canvas: Mutex<Option<(web_sys::HtmlCanvasElement, wgpu::Surface<'static>)>>,
 }
 
-/// A vello renderer and the caches that belong to it. A canvas keeps the
-/// core it was made with: its scene refers to glyphs in that core's atlas.
-pub(crate) struct RenderCore {
+/// A vello renderer with its own glyph atlas and image cache.
+///
+/// Every canvas draws with one core and keeps it for life (text in its
+/// scene refers to glyphs cached in that core). Canvases sharing a core
+/// take turns flushing, so code that flushes from several threads at once
+/// can give each thread its own core with [`Gpu::create_render_core`].
+/// [`Gpu::create_canvas`] uses the GPU's default core.
+///
+/// Cheap to clone; clones are the same core.
+#[derive(Clone)]
+pub struct RenderCore {
+	gpu: Gpu,
+	state: SharedCore,
+}
+
+impl RenderCore {
+	/// A new transparent canvas, `width` × `height` physical pixels, that
+	/// draws with this core.
+	pub fn create_canvas(&self, width: u32, height: u32) -> Result<Canvas> {
+		Canvas::new(&self.gpu, self.state.clone(), Dimensions::new(width, height))
+	}
+
+	/// The GPU this core renders on.
+	pub fn gpu(&self) -> &Gpu {
+		&self.gpu
+	}
+}
+
+/// The renderer and caches behind a [`RenderCore`]. Canvases hold this
+/// directly (not a `RenderCore`), so the default core stored in `Gpu`
+/// doesn't keep its own `Gpu` alive.
+pub(crate) struct CoreState {
 	pub(crate) renderer: Renderer,
-	/// Glyph atlas and image cache for the canvases using this core.
 	pub(crate) resources: Resources,
 }
 
-pub(crate) type SharedCore = Arc<Mutex<RenderCore>>;
+pub(crate) type SharedCore = Arc<Mutex<CoreState>>;
 
 /// How [`Gpu::new_with`] picks a GPU.
 #[derive(Clone, Debug)]
@@ -201,7 +226,7 @@ impl Gpu {
 				instance,
 				device,
 				queue,
-				cores: Mutex::new(Vec::new()),
+				default_core: OnceLock::new(),
 				bindings: RwLock::new(TextureBindings::new()),
 				next_texture_id: AtomicU64::new(1),
 				fonts: Fonts::new(),
@@ -257,9 +282,20 @@ impl Gpu {
 		self.inner.device.limits().max_texture_dimension_2d.min(u16::MAX as u32)
 	}
 
-	/// A new transparent canvas, `width` × `height` physical pixels.
+	/// A new transparent canvas, `width` × `height` physical pixels,
+	/// drawing with the default [`RenderCore`].
 	pub fn create_canvas(&self, width: u32, height: u32) -> Result<Canvas> {
-		Canvas::new(self, Dimensions::new(width, height))
+		let core = self.inner.default_core.get_or_init(|| self.new_core_state()).clone();
+		Canvas::new(self, core, Dimensions::new(width, height))
+	}
+
+	/// A new renderer for canvases, separate from the default one (see
+	/// [`RenderCore`]). Building one takes a few milliseconds.
+	pub fn create_render_core(&self) -> RenderCore {
+		RenderCore {
+			gpu: self.clone(),
+			state: self.new_core_state(),
+		}
 	}
 
 	/// A new transparent texture, for uploading pixels into.
@@ -267,15 +303,7 @@ impl Gpu {
 		Texture::new(self, Dimensions::new(width, height), wgpu::TextureUsages::empty())
 	}
 
-	/// The render core for canvases made on the current thread, created
-	/// on first use (or again after its last canvas was dropped).
-	pub(crate) fn thread_core(&self) -> SharedCore {
-		let id = std::thread::current().id();
-		let mut cores = self.inner.cores.lock().unwrap_or_else(|e| e.into_inner());
-		if let Some(core) = cores.iter().find(|(t, _)| *t == id).and_then(|(_, c)| c.upgrade()) {
-			return core;
-		}
-		cores.retain(|(t, core)| *t != id && core.strong_count() > 0);
+	fn new_core_state(&self) -> SharedCore {
 		let (renderer, resources) = Renderer::new(
 			&self.inner.device,
 			&self.inner.queue,
@@ -285,9 +313,7 @@ impl Gpu {
 				height: 1,
 			},
 		);
-		let core = Arc::new(Mutex::new(RenderCore { renderer, resources }));
-		cores.push((id, Arc::downgrade(&core)));
-		core
+		Arc::new(Mutex::new(CoreState { renderer, resources }))
 	}
 
 	pub(crate) fn read_bindings(&self) -> RwLockReadGuard<'_, TextureBindings> {

@@ -1,5 +1,4 @@
-use std::cell::RefCell;
-use std::sync::{Arc, Mutex, MutexGuard, RwLock, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 
 use parley::fontique::{Blob, Collection, CollectionOptions, SourceCache, SourceCacheOptions};
 
@@ -13,30 +12,29 @@ const INTER: &[u8] = include_bytes!("../../assets/fonts/Inter-Regular.ttf");
 ///
 /// Holds the system fonts (on native), the bundled Inter font (with the
 /// `default-font` feature), and anything you [`load`](Fonts::load).
-/// Cheap to clone, and usable from many threads at once: each thread
-/// shapes text with its own contexts, which share the loaded fonts.
+/// Cheap to clone, and usable from many threads at once: each shaping
+/// call borrows its own contexts from a pool, and they share the loaded fonts.
 #[derive(Clone)]
 pub struct Fonts {
 	inner: Arc<FontsShared>,
 }
 
 struct FontsShared {
-	/// Each thread's font context starts as a clone of this one. Its
-	/// collection and source cache are `shared`, so fonts loaded into any
-	/// clone (or this one) show up in all of them.
+	/// New shaping contexts start as a clone of this one. Its collection
+	/// and source cache are `shared`, so fonts loaded into any clone (or
+	/// this one) show up in all of them.
 	template: Mutex<parley::FontContext>,
+	/// Contexts not in use right now. Shaping takes one out (or clones the
+	/// template if there is none) and puts it back afterwards, so the pool
+	/// grows to the most shaping calls that ever ran at once.
+	idle: Mutex<Vec<ShapingContext>>,
 	default_family: RwLock<String>,
 }
 
-/// One thread's shaping state for one [`Fonts`].
-struct ThreadContext {
-	fonts: Weak<FontsShared>,
+/// What one shaping call needs to itself.
+struct ShapingContext {
 	font_cx: parley::FontContext,
 	layout_cx: parley::LayoutContext<Color>,
-}
-
-thread_local! {
-	static CONTEXTS: RefCell<Vec<ThreadContext>> = const { RefCell::new(Vec::new()) };
 }
 
 impl Fonts {
@@ -59,6 +57,7 @@ impl Fonts {
 		Self {
 			inner: Arc::new(FontsShared {
 				template: Mutex::new(font_cx),
+				idle: Mutex::new(Vec::new()),
 				default_family: RwLock::new(default_family),
 			}),
 		}
@@ -93,34 +92,20 @@ impl Fonts {
 		self.inner.template.lock().unwrap_or_else(|e| e.into_inner())
 	}
 
-	/// Run `f` with this thread's font and layout contexts, creating them
-	/// on first use. No lock is held while `f` runs, so threads shape text
-	/// in parallel. `f` must not shape text with these `Fonts` itself.
+	/// Run `f` with a font and layout context of its own. No lock is held
+	/// while `f` runs, so threads shape text in parallel.
 	pub(crate) fn with_context<R>(
 		&self,
 		f: impl FnOnce(&mut parley::FontContext, &mut parley::LayoutContext<Color>) -> R,
 	) -> R {
-		CONTEXTS.with(|contexts| {
-			let mut contexts = contexts.borrow_mut();
-			let index = match contexts
-				.iter()
-				.position(|c| std::ptr::eq(c.fonts.as_ptr(), Arc::as_ptr(&self.inner)))
-			{
-				Some(index) => index,
-				None => {
-					// Forget contexts of `Fonts` that no longer exist.
-					contexts.retain(|c| c.fonts.strong_count() > 0);
-					contexts.push(ThreadContext {
-						fonts: Arc::downgrade(&self.inner),
-						font_cx: self.template().clone(),
-						layout_cx: parley::LayoutContext::new(),
-					});
-					contexts.len() - 1
-				}
-			};
-			let context = &mut contexts[index];
-			f(&mut context.font_cx, &mut context.layout_cx)
-		})
+		let idle = self.inner.idle.lock().unwrap_or_else(|e| e.into_inner()).pop();
+		let mut cx = idle.unwrap_or_else(|| ShapingContext {
+			font_cx: self.template().clone(),
+			layout_cx: parley::LayoutContext::new(),
+		});
+		let result = f(&mut cx.font_cx, &mut cx.layout_cx);
+		self.inner.idle.lock().unwrap_or_else(|e| e.into_inner()).push(cx);
+		result
 	}
 }
 

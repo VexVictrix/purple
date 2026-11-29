@@ -1,4 +1,4 @@
-use std::sync::{Arc, MutexGuard};
+use std::sync::MutexGuard;
 
 use vello_gpu::kurbo::{self, Shape, Stroke};
 use vello_gpu::peniko::{self, ImageSampler};
@@ -6,7 +6,7 @@ use vello_gpu::{ClearSettings, Image, ImageSource, RenderOptions, RenderTarget, 
 
 use super::{ImageOptions, Paint, Texture};
 use crate::Result;
-use crate::gpu::{Gpu, RenderCore, SharedCore};
+use crate::gpu::{CoreState, Gpu, SharedCore};
 use crate::prim::{Affine, Color, Dimensions};
 use crate::shader::{CustomPass, Effect};
 use crate::text::{TextLayout, TextStyle};
@@ -36,13 +36,13 @@ pub struct Canvas {
 	deps: Vec<Texture>,
 	/// Copy of the canvas used by in-place effects; made on first use.
 	scratch: Option<Texture>,
-	/// The renderer this canvas draws with (that of the thread it was made
-	/// on). Text in the scene refers to glyphs cached in it.
+	/// The renderer this canvas draws with (see [`RenderCore`](crate::gpu::RenderCore)).
+	/// Text in the scene refers to glyphs cached in it.
 	core: SharedCore,
 }
 
 impl Canvas {
-	pub(crate) fn new(gpu: &Gpu, size: Dimensions<u32>) -> Result<Self> {
+	pub(crate) fn new(gpu: &Gpu, core: SharedCore, size: Dimensions<u32>) -> Result<Self> {
 		let texture = Texture::new(gpu, size, wgpu::TextureUsages::RENDER_ATTACHMENT)?;
 		// wgpu zero-initializes textures, so a new canvas is already transparent.
 		Ok(Self {
@@ -52,27 +52,11 @@ impl Canvas {
 			dirty: false,
 			deps: Vec::new(),
 			scratch: None,
-			core: gpu.thread_core(),
+			core,
 		})
 	}
 
-	/// Switch to the current thread's renderer, e.g. after moving the
-	/// canvas to another thread for good. Pending drawing is discarded
-	/// (its text refers to the old renderer's glyph cache); contents stay.
-	#[allow(dead_code)] // Only the threaded window module (legacy/window) needs this.
-	pub(crate) fn use_thread_core(&mut self) {
-		let core = self.texture.gpu().thread_core();
-		if Arc::ptr_eq(&core, &self.core) {
-			return;
-		}
-		self.core = core;
-		self.scene.reset();
-		self.deps.clear();
-		self.clear = None;
-		self.dirty = false;
-	}
-
-	fn lock_core(&self) -> MutexGuard<'_, RenderCore> {
+	fn lock_core(&self) -> MutexGuard<'_, CoreState> {
 		// A panic while rendering leaves nothing half-written that later
 		// renders depend on, so poisoning is ignored.
 		self.core.lock().unwrap_or_else(|e| e.into_inner())

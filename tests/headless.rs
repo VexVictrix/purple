@@ -19,11 +19,33 @@ fn read(canvas: &mut Canvas) -> PixelBuffer {
 }
 
 #[test]
+fn canvases_on_separate_render_cores_draw_from_threads() {
+	let gpu = gpu();
+	let handles: Vec<_> = (0..3)
+		.map(|_| {
+			let core = gpu.create_render_core();
+			std::thread::spawn(move || {
+				let mut canvas = core.create_canvas(16, 16).unwrap();
+				canvas.clear(Color::WHITE);
+				// Shapes text on this thread and caches glyphs in this core.
+				canvas.text("a", &TextStyle::new(8.0, Color::BLACK), Affine::IDENTITY);
+				let pixels = read(&mut canvas);
+				assert_eq!(pixels.pixel(15, 15), Some(WHITE));
+			})
+		})
+		.collect();
+	for handle in handles {
+		handle.join().unwrap();
+	}
+}
+
+#[test]
 fn gpu_handles_are_send_and_sync() {
 	fn send_sync<T: Send + Sync>() {}
 	fn send<T: Send>() {}
 	send_sync::<Gpu>();
 	send_sync::<Texture>();
+	send_sync::<RenderCore>();
 	send::<Canvas>();
 }
 

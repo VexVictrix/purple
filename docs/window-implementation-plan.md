@@ -154,30 +154,28 @@ Last, because it's what broke resizing before. Start with a short design note, n
   deadlock, because the main thread never waits on window threads. Web workers can block
   the same way (`Atomics.wait`); only the main browser thread can't, and it has the event
   loop anyway.
-- Render cores: `Gpu`'s per-thread renderer registry stays as it is. `src/window` has no
-  globals, and that's enough here.
+- Render cores: a window thread makes its own `gpu.create_render_core()` and creates its
+  canvas with `core.create_canvas(w, h)`, so canvases never switch cores (see
+  [no-globals-design.md](no-globals-design.md)).
 
 **Gate:** threaded mode becomes the native default only once the resize example shows
 0 mismatches and no squish or lag, the same as single-threaded.
 
 ## Phase 8 — Cleanup
 - [ ] Delete `legacy/`.
-- [ ] Remove `Canvas::use_thread_core` if Phase 7 made it unnecessary.
 - [ ] Mark the rewrite doc as done, or fold the remaining ideas into this plan.
 
 ---
 
 ## Outside this plan
-Mutable globals outside `src/window` (none inside it):
-- `src/text/fonts.rs`: `thread_local! CONTEXTS`, per-thread parley font/layout contexts.
-- `src/gpu/context.rs`: not a global, but `GpuInner::cores` looks up a renderer by
-  `ThreadId`, which works like one.
-- `src/shader/effect.rs`: `static WESL_ROOT` is immutable generated data, so not a problem.
+No mutable globals are left outside `src/window` either: font contexts are pooled in each
+`Fonts`, and canvases take their `RenderCore` explicitly ([no-globals-design.md](no-globals-design.md)).
+`src/shader/effect.rs`: `static WESL_ROOT` is immutable generated data, so not a problem.
 
 ## Decisions
 - The three resize mechanisms listed above are dropped for good.
 - `create_window` reports failure synchronously: `-> Result<WindowId>`.
-- No globals in `src/window`. The per-thread renderer registry in `Gpu` stays.
+- No mutable globals anywhere: no thread-locals, no lookups by thread id.
 
 ## Open questions
 
