@@ -175,7 +175,7 @@ the API. Steps, each its own commit with the resize example still at 0 mismatche
 - [x] **5f. `Shared<T>`:** `Arc<Mutex<T>>` inside, `with(|t| …)`, `T: Send`.
 - [x] **5g. Messages:** `app.window(id).send(msg)`, received as an event on the target
       window.
-- [ ] **5h. Optional extras** once the above feels right: `var!`, `state!`, a catch-all
+- ~~**5h. Optional extras**~~ Skipped for now; once the above feels right: `var!`, `state!`, a catch-all
       event, lifecycle events (open questions 2, 3 and 5 in the design doc).
 
 ## Phase 6 — Tests & docs for the single-threaded module
