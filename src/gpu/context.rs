@@ -37,7 +37,7 @@ pub(crate) struct GpuInner {
 	/// Serializes submits, presents and surface reconfiguration (see [`Gpu::submit`]).
 	submit: Mutex<()>,
 	/// WebGL2 only: the canvas the context was made on, until a window adopts it.
-	#[cfg(target_arch = "wasm32")]
+	#[cfg(all(target_family = "wasm", target_os = "unknown"))]
 	web_canvas: Mutex<Option<(web_sys::HtmlCanvasElement, wgpu::Surface<'static>)>>,
 }
 
@@ -117,9 +117,9 @@ impl Gpu {
 	}
 
 	pub async fn new_with(options: GpuOptions) -> Result<Self> {
-		#[cfg_attr(not(target_arch = "wasm32"), allow(unused_mut))]
+		#[cfg_attr(not(all(target_family = "wasm", target_os = "unknown")), allow(unused_mut))]
 		let mut backends = options.backends;
-		#[cfg(target_arch = "wasm32")]
+		#[cfg(all(target_family = "wasm", target_os = "unknown"))]
 		if backends.contains(wgpu::Backends::BROWSER_WEBGPU) && !wgpu::util::is_browser_webgpu_supported().await {
 			backends.remove(wgpu::Backends::BROWSER_WEBGPU);
 		}
@@ -128,7 +128,7 @@ impl Gpu {
 		let instance = wgpu::Instance::new(desc);
 
 		// WebGL2 picks its adapter from a surface, so make a canvas for it.
-		#[cfg(target_arch = "wasm32")]
+		#[cfg(all(target_family = "wasm", target_os = "unknown"))]
 		let web_canvas = if backends.contains(wgpu::Backends::BROWSER_WEBGPU) {
 			None
 		} else {
@@ -138,9 +138,9 @@ impl Gpu {
 				.map_err(|e| Error::NoAdapter(format!("WebGL2 is not available: {e}")))?;
 			Some((canvas, surface))
 		};
-		#[cfg(target_arch = "wasm32")]
+		#[cfg(all(target_family = "wasm", target_os = "unknown"))]
 		let compatible_surface = web_canvas.as_ref().map(|(_, surface)| surface);
-		#[cfg(not(target_arch = "wasm32"))]
+		#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 		let compatible_surface = None;
 
 		let adapter = instance
@@ -164,7 +164,7 @@ impl Gpu {
 			.await
 			.map_err(|e| Error::RequestDevice(e.to_string()))?;
 		let gpu = Self::from_parts(Some((instance, adapter)), device, queue);
-		#[cfg(target_arch = "wasm32")]
+		#[cfg(all(target_family = "wasm", target_os = "unknown"))]
 		{
 			*gpu.inner.web_canvas.lock().unwrap_or_else(|e| e.into_inner()) = web_canvas;
 		}
@@ -186,18 +186,18 @@ impl Gpu {
 
 	/// Whether this GPU can only present to a single canvas (WebGL2 on the web).
 	pub fn single_canvas(&self) -> bool {
-		cfg!(target_arch = "wasm32") && self.backend() == Some(wgpu::Backend::Gl)
+		cfg!(all(target_family = "wasm", target_os = "unknown")) && self.backend() == Some(wgpu::Backend::Gl)
 	}
 
 	/// Hand the WebGL2 canvas and its surface to the first window.
-	#[cfg(target_arch = "wasm32")]
+	#[cfg(all(target_family = "wasm", target_os = "unknown"))]
 	#[cfg_attr(not(feature = "window"), allow(dead_code))]
 	pub(crate) fn take_web_canvas(&self) -> Option<(web_sys::HtmlCanvasElement, wgpu::Surface<'static>)> {
 		self.inner.web_canvas.lock().unwrap_or_else(|e| e.into_inner()).take()
 	}
 
 	/// Blocking version of [`Gpu::new`] for native targets.
-	#[cfg(not(target_arch = "wasm32"))]
+	#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 	pub fn new_blocking() -> Result<Self> {
 		pollster::block_on(Self::new())
 	}
@@ -231,7 +231,7 @@ impl Gpu {
 				next_texture_id: AtomicU64::new(1),
 				fonts: Fonts::new(),
 				submit: Mutex::new(()),
-				#[cfg(target_arch = "wasm32")]
+				#[cfg(all(target_family = "wasm", target_os = "unknown"))]
 				web_canvas: Mutex::new(None),
 			}),
 		}
@@ -341,7 +341,7 @@ impl Gpu {
 	}
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_family = "wasm", target_os = "unknown"))]
 mod web {
 	use web_sys::wasm_bindgen::JsCast;
 

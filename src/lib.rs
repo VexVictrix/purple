@@ -7,7 +7,10 @@
 //! All sizes and coordinates are physical pixels.
 
 // On the web wgpu types are single-threaded, so `Arc` there is only for cheap clones.
-#![cfg_attr(target_arch = "wasm32", allow(clippy::arc_with_non_send_sync))]
+#![cfg_attr(
+	all(target_family = "wasm", target_os = "unknown"),
+	allow(clippy::arc_with_non_send_sync)
+)]
 
 pub use crosslog;
 /// The wgpu purple is built on, for custom passes and pipelines.

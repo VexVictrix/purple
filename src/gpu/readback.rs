@@ -52,7 +52,7 @@ pub(crate) async fn read_texture(gpu: &Gpu, texture: &wgpu::Texture, size: Dimen
 	});
 	// Native backends only make progress when polled; on the web the
 	// browser drives the callback and we just await it.
-	#[cfg(not(target_arch = "wasm32"))]
+	#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 	device
 		.poll(wgpu::PollType::wait_indefinitely())
 		.map_err(|e| Error::Readback(e.to_string()))?;

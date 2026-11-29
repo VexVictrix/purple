@@ -37,18 +37,18 @@ impl Purple {
 			state: None,
 			windows: HashMap::new(),
 			by_winit: HashMap::new(),
-			#[cfg(target_arch = "wasm32")]
+			#[cfg(all(target_family = "wasm", target_os = "unknown"))]
 			proxy: event_loop.create_proxy(),
 			error: None,
 		};
-		#[cfg(not(target_arch = "wasm32"))]
+		#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 		{
 			event_loop
 				.run_app(&mut runner)
 				.map_err(|e| Error::EventLoop(e.to_string()))?;
 			runner.error.map_or(Ok(()), Err)
 		}
-		#[cfg(target_arch = "wasm32")]
+		#[cfg(all(target_family = "wasm", target_os = "unknown"))]
 		{
 			use winit::platform::web::EventLoopExtWebSys;
 			event_loop.spawn_app(runner);
@@ -69,7 +69,7 @@ struct Runner {
 	state: Option<AppState>,
 	windows: HashMap<WindowId, WindowState>,
 	by_winit: HashMap<winit::window::WindowId, WindowId>,
-	#[cfg(target_arch = "wasm32")]
+	#[cfg(all(target_family = "wasm", target_os = "unknown"))]
 	proxy: winit::event_loop::EventLoopProxy<GpuReady>,
 	/// A fatal startup error, returned by `run`.
 	error: Option<Error>,
@@ -78,9 +78,9 @@ struct Runner {
 impl ApplicationHandler<GpuReady> for Runner {
 	fn resumed(&mut self, event_loop: &ActiveEventLoop) {
 		let Some(options) = self.gpu_options.take() else { return };
-		#[cfg(not(target_arch = "wasm32"))]
+		#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 		self.gpu_ready(event_loop, pollster::block_on(Gpu::new_with(options)));
-		#[cfg(target_arch = "wasm32")]
+		#[cfg(all(target_family = "wasm", target_os = "unknown"))]
 		{
 			let _ = event_loop;
 			let proxy = self.proxy.clone();

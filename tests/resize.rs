@@ -1,5 +1,5 @@
 //! Canvases that use only part of their texture after a resize.
-#![cfg(not(target_arch = "wasm32"))]
+#![cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 
 use purple::prelude::*;
 

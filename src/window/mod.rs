@@ -11,7 +11,7 @@ pub mod context;
 pub mod input;
 mod present;
 mod state;
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_family = "wasm", target_os = "unknown"))]
 mod web;
 
 pub use app::Purple;

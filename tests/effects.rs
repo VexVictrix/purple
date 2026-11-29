@@ -1,5 +1,5 @@
 //! Effects and custom passes, checked by reading pixels back.
-#![cfg(not(target_arch = "wasm32"))]
+#![cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 
 use purple::prelude::*;
 use purple::wgpu;

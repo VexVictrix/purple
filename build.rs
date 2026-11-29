@@ -2,7 +2,10 @@ fn main() {
 	// `threaded`: windows run on their own threads. Native only; the web is
 	// single-threaded.
 	println!("cargo::rustc-check-cfg=cfg(threaded)");
-	let wasm = std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("wasm32");
+	// Same test as `cfg(all(target_family = "wasm", target_os = "unknown"))`.
+	let family = std::env::var("CARGO_CFG_TARGET_FAMILY").unwrap_or_default();
+	let wasm =
+		family.split(',').any(|f| f == "wasm") && std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("unknown");
 	if std::env::var_os("CARGO_FEATURE_THREADS").is_some()
 		&& std::env::var_os("CARGO_FEATURE_WINDOW").is_some()
 		&& !wasm

@@ -1,6 +1,6 @@
 //! Headless GPU tests: draw, read the pixels back, check them.
 //! Needs a GPU adapter (a software one like llvmpipe works).
-#![cfg(not(target_arch = "wasm32"))]
+#![cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 
 use purple::prelude::*;
 

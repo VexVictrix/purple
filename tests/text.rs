@@ -1,5 +1,5 @@
 //! Text tests: layout metrics, and glyphs actually landing on a canvas.
-#![cfg(not(target_arch = "wasm32"))]
+#![cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 
 use purple::prelude::*;
 

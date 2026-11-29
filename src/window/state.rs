@@ -12,9 +12,9 @@
 use std::sync::Arc;
 
 use crosslog::prelude::{error, warn};
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 use std::time::Instant;
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_family = "wasm", target_os = "unknown"))]
 use web_time::Instant;
 use winit::dpi::PhysicalSize;
 use winit::event::WindowEvent;
@@ -73,9 +73,9 @@ impl WindowState {
 		}
 
 		// WebGL2: the GPU was set up on its own canvas; the first window takes it over.
-		#[cfg(not(target_arch = "wasm32"))]
+		#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 		let adopted_surface: Option<wgpu::Surface<'static>> = None;
-		#[cfg(target_arch = "wasm32")]
+		#[cfg(all(target_family = "wasm", target_os = "unknown"))]
 		let adopted_surface = {
 			let adopted = gpu.take_web_canvas();
 			if adopted.is_none() && gpu.single_canvas() {
