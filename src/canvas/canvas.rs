@@ -59,6 +59,7 @@ impl Canvas {
 	/// Switch to the current thread's renderer, e.g. after moving the
 	/// canvas to another thread for good. Pending drawing is discarded
 	/// (its text refers to the old renderer's glyph cache); contents stay.
+	#[allow(dead_code)] // Only the threaded window module (legacy/window) needs this.
 	pub(crate) fn use_thread_core(&mut self) {
 		let core = self.texture.gpu().thread_core();
 		if Arc::ptr_eq(&core, &self.core) {

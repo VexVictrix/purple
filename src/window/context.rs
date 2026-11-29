@@ -6,16 +6,10 @@ use crate::gpu::Gpu;
 use crate::prim::Dimensions;
 
 /// App-wide state: the GPU, and the ability to open windows or quit.
-/// No window is special; each one is opened through this.
 pub struct AppContext {
 	gpu: Gpu,
-	pub(crate) pending: Vec<PendingWindow>,
+	pub(crate) pending: Vec<(WindowConfig, Box<dyn WindowHandler>)>,
 	pub(crate) exit: bool,
-}
-
-pub(crate) struct PendingWindow {
-	pub(crate) config: WindowConfig,
-	pub(crate) handler: Box<dyn WindowHandler>,
 }
 
 impl AppContext {
@@ -36,10 +30,7 @@ impl AppContext {
 	/// `handler` is a [`WindowHandler`], or a closure
 	/// `|ctx: &mut WindowContext| { ... }` called every frame.
 	pub fn create_window(&mut self, config: WindowConfig, handler: impl WindowHandler) {
-		self.pending.push(PendingWindow {
-			config,
-			handler: Box::new(handler),
-		});
+		self.pending.push((config, Box::new(handler)));
 	}
 
 	/// Close every window and stop the app.
@@ -48,27 +39,9 @@ impl AppContext {
 	}
 }
 
-/// `Send` when windows run on their own threads (the `threads` feature on
-/// native), nothing otherwise. Window handlers must implement it.
-#[cfg(threaded)]
-pub trait MaybeSend: Send {}
-#[cfg(threaded)]
-impl<T: Send> MaybeSend for T {}
-
-/// `Send` when windows run on their own threads (the `threads` feature on
-/// native), nothing otherwise. Window handlers must implement it.
-#[cfg(not(threaded))]
-pub trait MaybeSend {}
-#[cfg(not(threaded))]
-impl<T> MaybeSend for T {}
-
 /// What a window does. Implement it on your own type, or pass a closure
 /// (which becomes [`WindowHandler::frame`]).
-///
-/// With the `threads` feature (native) each window's handler runs on that
-/// window's own thread, so it must be `Send`: share data between windows
-/// with `Arc<Mutex<..>>` or channels rather than `Rc<RefCell<..>>`.
-pub trait WindowHandler: MaybeSend + 'static {
+pub trait WindowHandler: 'static {
 	/// Called once per frame: read input, draw into `ctx.canvas()`.
 	/// Purple flushes the canvas and shows it afterwards.
 	fn frame(&mut self, ctx: &mut WindowContext);
@@ -82,7 +55,7 @@ pub trait WindowHandler: MaybeSend + 'static {
 	fn resized(&mut self, _ctx: &mut WindowContext) {}
 }
 
-impl<F: FnMut(&mut WindowContext) + MaybeSend + 'static> WindowHandler for F {
+impl<F: FnMut(&mut WindowContext) + 'static> WindowHandler for F {
 	fn frame(&mut self, ctx: &mut WindowContext) {
 		self(ctx)
 	}
@@ -108,7 +81,7 @@ impl WindowContext<'_> {
 		self.input
 	}
 
-	/// Inner size in physical pixels.
+	/// Inner size in physical pixels (the canvas size).
 	pub fn size(&self) -> Dimensions<u32> {
 		self.canvas.size()
 	}

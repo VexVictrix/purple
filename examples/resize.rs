@@ -1,0 +1,161 @@
+//! Resize test bed for the single-threaded window module.
+//!
+//! Everything here is drawn relative to the canvas edges, so any mismatch
+//! between canvas, surface and window shows up as a visible defect:
+//!
+//! - a 1-pixel white border on the outermost pixels (should never be cut
+//!   off or doubled),
+//! - coloured 16x16 squares in each corner,
+//! - diagonals from corner to corner (should always meet the corners),
+//! - a vertical bar sweeping left to right (a stretched or stale frame
+//!   makes it jump or smear),
+//! - the canvas size next to the window's own inner size; the screen turns
+//!   red if they disagree during a frame.
+//!
+//! Keys: Space = toggle automatic resizing, Esc = quit.
+//! Args: `--on-demand` (redraw only on input/resize), `--no-vsync`.
+//! Env:  `PURPLE_EXIT_AFTER_FRAMES=n` quits after n frames (with `--auto`
+//!       to start with automatic resizing on).
+//!
+//! ```sh
+//! cargo run --example resize
+//! cargo run --example resize -- --auto
+//! ```
+
+use purple::prelude::*;
+use winit::dpi::PhysicalSize;
+
+fn main() {
+	let args: Vec<String> = std::env::args().collect();
+	let has = |flag: &str| args.iter().any(|a| a == flag);
+	let config = WindowConfig::new()
+		.with_title("purple: resize test (Space = auto-resize, Esc = quit)")
+		.with_size(800, 600)
+		.with_min_size(64, 64)
+		.with_continuous(!has("--on-demand"))
+		.with_vsync(!has("--no-vsync"));
+	let test = ResizeTest {
+		auto: has("--auto"),
+		..Default::default()
+	};
+	Purple::run(move |app| app.create_window(config, test)).unwrap();
+}
+
+#[derive(Default)]
+struct ResizeTest {
+	frames: u64,
+	resizes: u64,
+	mismatched_frames: u64,
+	time: f64,
+	auto: bool,
+	auto_time: f64,
+}
+
+impl WindowHandler for ResizeTest {
+	fn resized(&mut self, ctx: &mut WindowContext) {
+		self.resizes += 1;
+		let size = ctx.size();
+		println!("resize #{:<5} frame {:<6} -> {}x{}", self.resizes, self.frames, size.width, size.height);
+	}
+
+	fn frame(&mut self, ctx: &mut WindowContext) {
+		self.frames += 1;
+		let dt = ctx.delta().min(0.1);
+		self.time += dt;
+
+		if ctx.input().key(KeyCode::Escape).pressed {
+			ctx.app().exit();
+		}
+		if ctx.input().key(KeyCode::Space).pressed {
+			self.auto = !self.auto;
+		}
+		if let Some(limit) = std::env::var("PURPLE_EXIT_AFTER_FRAMES")
+			.ok()
+			.and_then(|v| v.parse::<u64>().ok())
+			&& self.frames >= limit
+		{
+			println!(
+				"{} frames, {} resizes, {} mismatched frames",
+				self.frames, self.resizes, self.mismatched_frames
+			);
+			ctx.app().exit();
+		}
+
+		let canvas_size = ctx.size();
+		let window_size = ctx.winit_window().inner_size();
+		let mismatch = (canvas_size.width, canvas_size.height) != (window_size.width, window_size.height);
+		if mismatch {
+			self.mismatched_frames += 1;
+			eprintln!(
+				"frame {}: canvas {}x{} but window {}x{}",
+				self.frames, canvas_size.width, canvas_size.height, window_size.width, window_size.height
+			);
+		}
+
+		// Automatic resizing: sweep the size along a Lissajous curve. Requested
+		// after the check above, since it applies from the next frame on.
+		if self.auto {
+			self.auto_time += dt;
+			let t = self.auto_time;
+			let w = 500.0 + 300.0 * (t * 1.3).sin();
+			let h = 400.0 + 200.0 * (t * 1.9).cos();
+			let _ = ctx.winit_window().request_inner_size(PhysicalSize::new(w as u32, h as u32));
+		}
+
+		let info = format!(
+			"canvas {}x{}   window {}x{}\nframe {}   resizes {}   mismatched frames {}\n{:.0} fps   auto-resize {}",
+			canvas_size.width,
+			canvas_size.height,
+			window_size.width,
+			window_size.height,
+			self.frames,
+			self.resizes,
+			self.mismatched_frames,
+			ctx.fps(),
+			if self.auto { "on" } else { "off" },
+		);
+
+		let (w, h) = (canvas_size.width as f64, canvas_size.height as f64);
+		let id = Affine::IDENTITY;
+		let canvas = ctx.canvas();
+		canvas.clear(if mismatch { Color::rgb(160, 0, 0) } else { Color::rgb(24, 16, 36) });
+
+		// Grid every 50 px from the top-left.
+		let grid = Color::rgb(50, 40, 70);
+		let thin = Stroke::new(1.0);
+		let mut x = 50.0;
+		while x < w {
+			canvas.stroke(&line(x + 0.5, 0.0, x + 0.5, h), grid, &thin, id);
+			x += 50.0;
+		}
+		let mut y = 50.0;
+		while y < h {
+			canvas.stroke(&line(0.0, y + 0.5, w, y + 0.5), grid, &thin, id);
+			y += 50.0;
+		}
+
+		// Diagonals.
+		let diag = Color::rgb(120, 90, 170);
+		canvas.stroke(&line(0.0, 0.0, w, h), diag, &Stroke::new(2.0), id);
+		canvas.stroke(&line(w, 0.0, 0.0, h), diag, &Stroke::new(2.0), id);
+
+		// Sweeping bar, once across every 2 seconds.
+		let bar_x = (self.time * 0.5).fract() * w;
+		canvas.fill(&rect(bar_x - 4.0, 0.0, 8.0, h), Color::rgb(255, 170, 60), id);
+
+		// Centre marker.
+		canvas.stroke(&circle(w / 2.0, h / 2.0, 40.0), Color::WHITE, &Stroke::new(2.0), id);
+
+		// Corner squares.
+		let s = 16.0;
+		canvas.fill(&rect(0.0, 0.0, s, s), Color::RED, id);
+		canvas.fill(&rect(w - s, 0.0, s, s), Color::GREEN, id);
+		canvas.fill(&rect(0.0, h - s, s, s), Color::BLUE, id);
+		canvas.fill(&rect(w - s, h - s, s, s), Color::rgb(255, 255, 0), id);
+
+		// 1-pixel border on the outermost pixels.
+		canvas.stroke(&rect(0.5, 0.5, w - 1.0, h - 1.0), Color::WHITE, &thin, id);
+
+		canvas.text(&info, &TextStyle::new(16.0, Color::WHITE), id.translate(28, 28));
+	}
+}

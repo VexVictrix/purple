@@ -36,6 +36,10 @@ wesl = { version = "0.4", optional = true }
 # Gamepads (with windowing):
 # gilrs = "0.11"
 
+[dev-dependencies]
+# The resize example calls winit directly (request_inner_size).
+winit = "0.30"
+
 [build-dependencies]
 wesl = "0.4"
 
@@ -54,3 +58,7 @@ required-features = ["image"]
 [[example]]
 name = "effects"
 required-features = ["wesl"]
+
+[[example]]
+name = "resize"
+required-features = ["window"]

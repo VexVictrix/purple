@@ -1,0 +1,289 @@
+//! One window: its surface, backbuffer canvas, input and handler.
+
+use std::sync::Arc;
+
+use crosslog::prelude::{error, warn};
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::Instant;
+#[cfg(target_arch = "wasm32")]
+use web_time::Instant;
+use winit::dpi::PhysicalSize;
+use winit::event::WindowEvent;
+use winit::event_loop::ActiveEventLoop;
+use winit::window::{Fullscreen, Window};
+
+use super::present::Presenter;
+use super::{AppContext, Input, WindowConfig, WindowContext, WindowHandler};
+use crate::canvas::Canvas;
+use crate::gpu::Gpu;
+use crate::prim::Point;
+use crate::{Error, Result};
+
+pub(crate) struct WindowState {
+	pub(crate) window: Arc<Window>,
+	surface: wgpu::Surface<'static>,
+	surface_config: wgpu::SurfaceConfiguration,
+	/// Non-sRGB view of the surface format; the canvas is already sRGB-encoded.
+	view_format: wgpu::TextureFormat,
+	presenter: Presenter,
+	/// Size uniform and bind group for the present shader. The bind group
+	/// points at the canvas texture, so it is rebuilt when that changes.
+	present_size: wgpu::Buffer,
+	present_source: wgpu::BindGroup,
+	present_texture: vello_gpu::TextureId,
+	canvas: Canvas,
+	input: Input,
+	handler: Box<dyn WindowHandler>,
+	continuous: bool,
+	last_frame: Instant,
+}
+
+impl WindowState {
+	pub(crate) fn open(
+		event_loop: &ActiveEventLoop,
+		gpu: &Gpu,
+		config: WindowConfig,
+		handler: Box<dyn WindowHandler>,
+	) -> Result<Self> {
+		let (instance, adapter) = gpu.inner.instance.as_ref().ok_or_else(|| {
+			Error::Window("this Gpu was made with Gpu::from_wgpu and has no instance to create surfaces with".into())
+		})?;
+
+		#[allow(unused_mut)]
+		let mut attributes = Window::default_attributes()
+			.with_title(config.title.as_str())
+			.with_inner_size(PhysicalSize::new(config.size.width, config.size.height))
+			.with_resizable(config.resizable)
+			.with_decorations(config.decorations)
+			.with_fullscreen(config.fullscreen.then_some(Fullscreen::Borderless(None)));
+		if let Some(min) = config.min_size {
+			attributes = attributes.with_min_inner_size(PhysicalSize::new(min.width, min.height));
+		}
+
+		// WebGL2: the GPU was set up on its own canvas; the first window takes it over.
+		#[cfg(not(target_arch = "wasm32"))]
+		let adopted_surface: Option<wgpu::Surface<'static>> = None;
+		#[cfg(target_arch = "wasm32")]
+		let adopted_surface = {
+			let adopted = gpu.take_web_canvas();
+			if adopted.is_none() && gpu.single_canvas() {
+				return Err(Error::Window("WebGL2 can only show one window".into()));
+			}
+			let (canvas, surface) = adopted.unzip();
+			attributes = super::web::place_canvas(attributes, config.canvas_id.as_deref(), canvas)?;
+			surface
+		};
+
+		let window = Arc::new(
+			event_loop
+				.create_window(attributes)
+				.map_err(|e| Error::Window(e.to_string()))?,
+		);
+		let surface = match adopted_surface {
+			Some(surface) => surface,
+			None => instance
+				.create_surface(window.clone())
+				.map_err(|e| Error::Window(e.to_string()))?,
+		};
+
+		// Prefer a non-sRGB surface; else view an sRGB one as non-sRGB; else
+		// (WebGL2, no views) present to it directly and decode in the shader.
+		let caps = surface.get_capabilities(adapter);
+		let format = caps
+			.formats
+			.iter()
+			.copied()
+			.find(|f| !f.is_srgb())
+			.or_else(|| caps.formats.first().copied())
+			.ok_or_else(|| Error::Window("the GPU adapter can't present to this window".into()))?;
+		let views_supported = adapter
+			.get_downlevel_capabilities()
+			.flags
+			.contains(wgpu::DownlevelFlags::SURFACE_VIEW_FORMATS);
+		let view_format = if views_supported {
+			format.remove_srgb_suffix()
+		} else {
+			format
+		};
+
+		let size = window.inner_size();
+		let (width, height) = (size.width.max(1), size.height.max(1));
+		let surface_config = wgpu::SurfaceConfiguration {
+			usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+			format,
+			width,
+			height,
+			present_mode: if config.vsync {
+				wgpu::PresentMode::AutoVsync
+			} else {
+				wgpu::PresentMode::AutoNoVsync
+			},
+			desired_maximum_frame_latency: 2,
+			// Opaque where possible, so the compositor doesn't blend the window.
+			alpha_mode: if caps.alpha_modes.contains(&wgpu::CompositeAlphaMode::Opaque) {
+				wgpu::CompositeAlphaMode::Opaque
+			} else {
+				caps.alpha_modes[0]
+			},
+			color_space: wgpu::SurfaceColorSpace::Auto,
+			view_formats: if view_format == format {
+				vec![]
+			} else {
+				vec![view_format]
+			},
+		};
+		gpu.configure_surface(&surface, &surface_config);
+
+		let canvas = gpu.create_canvas(width, height)?;
+		let presenter = Presenter::new(gpu.device(), view_format);
+		let present_size = Presenter::size_buffer(gpu.device());
+		Presenter::write_size(gpu.queue(), &present_size, width, height);
+		let present_source = presenter.bind_group(gpu.device(), canvas.texture().view(), &present_size);
+		let present_texture = canvas.texture().id();
+		window.request_redraw();
+
+		Ok(Self {
+			window,
+			surface,
+			surface_config,
+			view_format,
+			presenter,
+			present_size,
+			present_source,
+			present_texture,
+			canvas,
+			input: Input::default(),
+			handler,
+			continuous: config.continuous,
+			last_frame: Instant::now(),
+		})
+	}
+
+	/// Handle one winit event. Returns `true` if the window should close.
+	pub(crate) fn event(&mut self, app: &mut AppContext, event: WindowEvent) -> bool {
+		let mut close = false;
+		match event {
+			WindowEvent::Resized(size) => self.resize(app, size.width, size.height, &mut close),
+			WindowEvent::RedrawRequested => {
+				// Not every size change sends `Resized`: when
+				// `request_inner_size` applies the size immediately (always on
+				// Wayland) winit sends no event. So check before every frame.
+				let size = self.window.inner_size();
+				self.resize(app, size.width, size.height, &mut close);
+				if !close {
+					self.frame(app, &mut close);
+				}
+			}
+			WindowEvent::CloseRequested => {
+				let mut accept = true;
+				self.with_context(app, 0.0, &mut close, |h, ctx| accept = h.close_requested(ctx));
+				close |= accept;
+			}
+			WindowEvent::Focused(focused) => self.input.focus(focused),
+			WindowEvent::CursorMoved { position, .. } => self.input.cursor_moved(Point::new(position.x, position.y)),
+			WindowEvent::CursorLeft { .. } => self.input.cursor_left(),
+			WindowEvent::MouseInput { state, button, .. } => self.input.mouse_input(button, state),
+			WindowEvent::MouseWheel { delta, .. } => self.input.wheel(delta),
+			WindowEvent::KeyboardInput { event, .. } => self.input.keyboard(&event),
+			_ => return false,
+		}
+		// Input arrived: an on-demand window should show its effect.
+		if !self.continuous && !close {
+			self.window.request_redraw();
+		}
+		close
+	}
+
+	/// Reconfigure the surface and resize the canvas, right away.
+	fn resize(&mut self, app: &mut AppContext, width: u32, height: u32, close: &mut bool) {
+		let (width, height) = (width.max(1), height.max(1));
+		if (width, height) == (self.surface_config.width, self.surface_config.height) {
+			return;
+		}
+		let gpu = app.gpu().clone();
+		self.surface_config.width = width;
+		self.surface_config.height = height;
+		gpu.configure_surface(&self.surface, &self.surface_config);
+
+		if let Err(e) = self.canvas.resize(width, height) {
+			error!("purple: could not resize window canvas: {e}");
+		}
+		let size = self.canvas.size();
+		Presenter::write_size(gpu.queue(), &self.present_size, size.width, size.height);
+		let texture = self.canvas.texture();
+		if texture.id() != self.present_texture {
+			self.present_texture = texture.id();
+			self.present_source = self
+				.presenter
+				.bind_group(gpu.device(), texture.view(), &self.present_size);
+		}
+
+		self.with_context(app, 0.0, close, |h, ctx| h.resized(ctx));
+		self.window.request_redraw();
+	}
+
+	/// Run the handler, then flush the canvas and show it.
+	fn frame(&mut self, app: &mut AppContext, close: &mut bool) {
+		let now = Instant::now();
+		let delta = now.duration_since(self.last_frame).as_secs_f64();
+		self.last_frame = now;
+		self.with_context(app, delta, close, |h, ctx| h.frame(ctx));
+		self.input.end_frame();
+		if *close {
+			return;
+		}
+		self.present(app.gpu());
+		if self.continuous {
+			self.window.request_redraw();
+		}
+	}
+
+	fn present(&mut self, gpu: &Gpu) {
+		let frame = match self.surface.get_current_texture() {
+			wgpu::CurrentSurfaceTexture::Success(frame) | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
+			other => {
+				// Nothing to show on, but keep the canvas up to date.
+				if let Err(e) = self.canvas.flush() {
+					error!("purple: rendering failed: {e}");
+				}
+				match other {
+					wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+						gpu.configure_surface(&self.surface, &self.surface_config);
+						self.window.request_redraw();
+					}
+					wgpu::CurrentSurfaceTexture::Validation => warn!("purple: surface validation error; skipping frame"),
+					_ => {}
+				}
+				return;
+			}
+		};
+		let view = frame.texture.create_view(&wgpu::TextureViewDescriptor {
+			format: Some(self.view_format),
+			..Default::default()
+		});
+		let (presenter, source) = (&self.presenter, &self.present_source);
+		if let Err(e) = self.canvas.flush_then(|encoder| presenter.draw(encoder, &view, source)) {
+			error!("purple: rendering failed: {e}");
+		}
+		self.window.pre_present_notify();
+		gpu.present(frame);
+	}
+
+	fn with_context(
+		&mut self,
+		app: &mut AppContext,
+		delta: f64,
+		close: &mut bool,
+		f: impl FnOnce(&mut dyn WindowHandler, &mut WindowContext),
+	) {
+		let mut ctx = WindowContext {
+			app,
+			window: &self.window,
+			canvas: &mut self.canvas,
+			input: &self.input,
+			delta,
+			close,
+		};
+		f(&mut *self.handler, &mut ctx);
+	}
+}
