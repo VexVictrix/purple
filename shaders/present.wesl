@@ -1,8 +1,19 @@
 // Copies a window's backbuffer canvas onto its surface, 1:1.
 // The canvas holds sRGB-encoded, premultiplied RGBA8; the surface view is
 // always a non-sRGB format, so values pass through unchanged.
+//
+// The canvas texture may be allocated larger than the canvas (so resizing
+// rarely reallocates it); `canvas_size` is the part in use, at its top-left.
 
 @group(0) @binding(0) var source: texture_2d<f32>;
+@group(0) @binding(1) var<uniform> canvas_size: vec4u;
+
+// The canvas pixel shown at `position`, clamped to the canvas.
+fn canvas_texel(position: vec4f) -> vec4f {
+	let size = vec2i(canvas_size.xy);
+	let texel = clamp(vec2i(position.xy), vec2i(0), size - vec2i(1));
+	return textureLoad(source, texel, 0);
+}
 
 // One triangle that covers the whole screen.
 @vertex
@@ -13,9 +24,7 @@ fn vs_main(@builtin(vertex_index) index: u32) -> @builtin(position) vec4f {
 
 @fragment
 fn fs_main(@builtin(position) position: vec4f) -> @location(0) vec4f {
-	let size = vec2i(textureDimensions(source));
-	let texel = clamp(vec2i(position.xy), vec2i(0), size - vec2i(1));
-	return textureLoad(source, texel, 0);
+	return canvas_texel(position);
 }
 
 // For sRGB surfaces that can't be given a non-sRGB view (WebGL2): decode
@@ -26,8 +35,6 @@ fn srgb_to_linear(c: vec3f) -> vec3f {
 
 @fragment
 fn fs_main_srgb(@builtin(position) position: vec4f) -> @location(0) vec4f {
-	let size = vec2i(textureDimensions(source));
-	let texel = clamp(vec2i(position.xy), vec2i(0), size - vec2i(1));
-	let c = textureLoad(source, texel, 0);
+	let c = canvas_texel(position);
 	return vec4f(srgb_to_linear(c.rgb), c.a);
 }

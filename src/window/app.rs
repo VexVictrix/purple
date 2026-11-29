@@ -97,10 +97,6 @@ pub(crate) enum UserEvent {
 	/// A window thread ended (closed, or its handler panicked).
 	#[cfg(threaded)]
 	WindowClosed(WindowId),
-	/// Sent to ourselves from `about_to_wait`: arrives once winit has
-	/// redrawn window decorations for this round's resizes.
-	#[cfg(threaded)]
-	ReleaseResizes,
 }
 
 /// What the main thread keeps per window.
@@ -170,67 +166,32 @@ impl ApplicationHandler<UserEvent> for Runner {
 					worker.join();
 				}
 			}
-			#[cfg(threaded)]
-			UserEvent::ReleaseResizes => {
-				for worker in self.windows.values_mut() {
-					worker.release_resize();
-				}
-			}
 		}
 		self.after_callback(event_loop);
 	}
 
 	fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
-		#[cfg(threaded)]
-		{
-			let _ = event_loop;
-			let Some(worker) = self.windows.get_mut(&id) else {
+		match event {
+			// Only recorded: the window's next frame applies the newest size,
+			// so a burst of resizes costs one surface reconfigure. That frame
+			// is the next `RedrawRequested`, which winit sends after a resize
+			// and, on Wayland, paces to the display. Drawing extra frames here
+			// instead queues them behind vsync, adding seconds of lag.
+			WindowEvent::Resized(size) => {
+				if let Some(slot) = self.windows.get(&id) {
+					slot.size.set(size.width.max(1), size.height.max(1));
+				}
 				return;
-			};
-			if matches!(event, WindowEvent::RedrawRequested) {
-				worker.send(WorkerMsg::Redraw);
-			} else if let WindowEvent::Resized(size) = event {
-				worker.resize(size.width.max(1), size.height.max(1));
-			} else if let Some(event) = WinEvent::from_winit(&event) {
-				worker.send(WorkerMsg::Event(event));
+			}
+			WindowEvent::RedrawRequested => self.redraw(id),
+			event => {
+				let Some(event) = WinEvent::from_winit(&event) else {
+					return;
+				};
+				self.dispatch(id, event);
 			}
 		}
-		#[cfg(not(threaded))]
-		{
-			let (Some(app), Some(entry)) = (self.app.as_mut(), self.windows.get_mut(&id)) else {
-				return;
-			};
-			let out = if matches!(event, WindowEvent::RedrawRequested) {
-				let out = entry.frame(app);
-				if entry.continuous {
-					entry.window.request_redraw();
-				}
-				out
-			} else if let Some(event) = WinEvent::from_winit(&event) {
-				// After a resize winit sends RedrawRequested itself, once it
-				// has redrawn the window decorations to match.
-				let out = entry.handle(app, event);
-				if out.redraw && !entry.continuous {
-					entry.window.request_redraw();
-				}
-				out
-			} else {
-				return;
-			};
-			if out.close {
-				self.windows.remove(&id);
-			}
-			self.after_callback(event_loop);
-		}
-	}
-
-	/// winit redraws window decorations right after this; the event sent
-	/// here arrives on the next wakeup, so it lets resized frames through.
-	#[cfg(threaded)]
-	fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
-		if self.windows.values().any(|w| w.resize_pending()) {
-			let _ = self.proxy.send_event(UserEvent::ReleaseResizes);
-		}
+		self.after_callback(event_loop);
 	}
 
 	fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
@@ -239,6 +200,48 @@ impl ApplicationHandler<UserEvent> for Runner {
 }
 
 impl Runner {
+	/// Draw a frame of window `id`.
+	fn redraw(&mut self, id: WindowId) {
+		#[cfg(threaded)]
+		if let Some(worker) = self.windows.get(&id) {
+			worker.send(WorkerMsg::Redraw);
+		}
+		#[cfg(not(threaded))]
+		{
+			let (Some(app), Some(entry)) = (self.app.as_mut(), self.windows.get_mut(&id)) else {
+				return;
+			};
+			let out = entry.frame(app);
+			if entry.continuous {
+				entry.window.request_redraw();
+			}
+			if out.close {
+				self.windows.remove(&id);
+			}
+		}
+	}
+
+	/// Apply an input or close event to window `id`.
+	fn dispatch(&mut self, id: WindowId, event: WinEvent) {
+		#[cfg(threaded)]
+		if let Some(worker) = self.windows.get(&id) {
+			worker.send(WorkerMsg::Event(event));
+		}
+		#[cfg(not(threaded))]
+		{
+			let (Some(app), Some(entry)) = (self.app.as_mut(), self.windows.get_mut(&id)) else {
+				return;
+			};
+			let out = entry.handle(app, event);
+			if out.redraw && !entry.continuous {
+				entry.window.request_redraw();
+			}
+			if out.close {
+				self.windows.remove(&id);
+			}
+		}
+	}
+
 	fn gpu_ready(&mut self, event_loop: &ActiveEventLoop, gpu: Result<Gpu>) {
 		let gpu = match gpu {
 			Ok(gpu) => gpu,
@@ -260,16 +263,9 @@ impl Runner {
 		let pending = std::mem::take(&mut app.pending);
 		let exit = std::mem::take(&mut app.exit);
 		for request in pending {
-			let presenters = &mut self.presenters;
-			let mut presenter_for = |format| {
-				presenters
-					.entry(format)
-					.or_insert_with(|| Arc::new(Presenter::new(gpu.device(), format)))
-					.clone()
-			};
 			// A window that can't open is reported, not fatal; the app still
 			// exits below if it leaves no window open.
-			let entry = match WindowEntry::open(event_loop, &gpu, &mut presenter_for, request) {
+			let entry = match WindowEntry::open(event_loop, &gpu, &mut self.presenters, request) {
 				Ok(entry) => entry,
 				Err(e) => {
 					error!("purple: {e}");

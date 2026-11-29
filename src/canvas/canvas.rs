@@ -2,7 +2,7 @@ use std::sync::{Arc, MutexGuard};
 
 use vello_gpu::kurbo::{self, Shape, Stroke};
 use vello_gpu::peniko::{self, ImageSampler};
-use vello_gpu::{ClearSettings, Image, ImageSource, RenderOptions, RenderTarget, Scene, TargetInit, TextureRegion};
+use vello_gpu::{ClearSettings, Image, ImageSource, RenderOptions, RenderTarget, Scene, TargetInit};
 
 use super::{ImageOptions, Paint, Texture};
 use crate::Result;
@@ -14,6 +14,10 @@ use parley::PositionedLayoutItem;
 
 /// Curve flattening tolerance, in pixels.
 const TOLERANCE: f64 = 0.1;
+
+/// Canvas textures are allocated in steps of this many pixels, so resizing
+/// (e.g. dragging a window edge) rarely needs a new texture.
+const SIZE_STEP: u32 = 256;
 
 /// Something you draw into, backed by its own GPU texture.
 ///
@@ -75,18 +79,33 @@ impl Canvas {
 
 	/// Change the size. Contents and pending drawing are discarded and the
 	/// canvas becomes transparent. Does nothing if the size is unchanged.
+	///
+	/// The texture is only reallocated when the new size doesn't fit it, or
+	/// fits it with a lot to spare; otherwise the canvas just uses less or
+	/// more of it (see [`Texture::extent`]).
 	pub fn resize(&mut self, width: u32, height: u32) -> Result<()> {
 		let size = Dimensions::new(width, height);
 		if size == self.size() {
 			return Ok(());
 		}
-		let texture = Texture::new(self.texture.gpu(), size, wgpu::TextureUsages::RENDER_ATTACHMENT)?;
-		self.texture = texture;
+		let gpu = self.texture.gpu().clone();
+		gpu.check_size(size)?;
+		let extent = self.texture.extent();
+		let fits = width <= extent.width && height <= extent.height;
+		let wasteful = (width as u64 * height as u64) * 4 < extent.width as u64 * extent.height as u64;
+		self.texture = if fits && !wasteful {
+			self.texture.with_size(size)
+		} else {
+			let max = gpu.device().limits().max_texture_dimension_2d;
+			let step = |v: u32| v.next_multiple_of(SIZE_STEP).min(max);
+			let extent = Dimensions::new(step(width), step(height));
+			Texture::new(&gpu, extent, wgpu::TextureUsages::RENDER_ATTACHMENT)?.with_size(size)
+		};
 		self.scene.reset_and_resize(width as u16, height as u16);
 		self.deps.clear();
-		self.scratch = None;
-		self.clear = None;
-		self.dirty = false;
+		// The reused part still holds old pixels.
+		self.clear = Some(Color::TRANSPARENT);
+		self.dirty = true;
 		Ok(())
 	}
 
@@ -145,7 +164,7 @@ impl Canvas {
 
 	pub fn draw_texture_with(&mut self, texture: &Texture, transform: Affine, options: ImageOptions) {
 		let image = Image {
-			image: ImageSource::external_texture(texture.id(), TextureRegion::Full, true),
+			image: ImageSource::external_texture(texture.id(), texture.region(), true),
 			sampler: ImageSampler {
 				x_extend: peniko::Extend::Pad,
 				y_extend: peniko::Extend::Pad,
@@ -328,10 +347,11 @@ impl Canvas {
 	pub fn apply_effect(&mut self, effect: &Effect, params: &[u8]) -> Result<()> {
 		self.flush()?;
 		let size = self.size();
-		if self.scratch.as_ref().is_none_or(|s| s.size() != size) {
-			self.scratch = Some(Texture::new(self.texture.gpu(), size, wgpu::TextureUsages::empty())?);
+		let extent = self.texture.extent();
+		if self.scratch.as_ref().is_none_or(|s| s.extent() != extent) {
+			self.scratch = Some(Texture::new(self.texture.gpu(), extent, wgpu::TextureUsages::empty())?);
 		}
-		let scratch = self.scratch.as_ref().unwrap();
+		let scratch = self.scratch.as_ref().unwrap().with_size(size);
 		let gpu = self.texture.gpu();
 		let mut encoder = gpu.device().create_command_encoder(&wgpu::CommandEncoderDescriptor {
 			label: Some("purple effect"),
@@ -345,12 +365,7 @@ impl Canvas {
 				depth_or_array_layers: 1,
 			},
 		);
-		effect.encode(
-			&mut encoder,
-			(scratch.view(), size),
-			(self.texture.view(), size),
-			params,
-		);
+		effect.encode(&mut encoder, &scratch, &self.texture, params);
 		gpu.submit([encoder.finish()]);
 		Ok(())
 	}
@@ -367,12 +382,7 @@ impl Canvas {
 		let mut encoder = gpu.device().create_command_encoder(&wgpu::CommandEncoderDescriptor {
 			label: Some("purple effect"),
 		});
-		effect.encode(
-			&mut encoder,
-			(source.view(), source.size()),
-			(self.texture.view(), self.size()),
-			params,
-		);
+		effect.encode(&mut encoder, source, &self.texture, params);
 		gpu.submit([encoder.finish()]);
 		Ok(())
 	}

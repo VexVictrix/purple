@@ -5,9 +5,13 @@
 //! events, call the handler, flush, present. Waiting for vsync blocks only
 //! that window's thread, so windows on displays with different refresh
 //! rates each run at their own pace.
+//!
+//! As in single-thread mode, frames are drawn on `RedrawRequested` (on
+//! Wayland winit holds that back until the compositor's frame callback,
+//! which paces frames to the display, resizes included). Only continuous
+//! windows with vsync off draw in a loop.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -17,15 +21,12 @@ use winit::window::{Window, WindowId};
 
 use super::AppContext;
 use super::app::UserEvent;
-use super::entry::{PresentGate, WinEvent, WindowEntry, pack_size};
+use super::entry::{Presented, SizeSlot, WinEvent, WindowEntry};
 use crate::gpu::Gpu;
 use crate::{Error, Result};
 
 pub(crate) enum WorkerMsg {
 	Event(WinEvent),
-	/// A resize, numbered so its first frame can wait for the main thread's
-	/// go-ahead (see [`PresentGate`]).
-	Resize(u32, u32, u64),
 	Redraw,
 	Shutdown,
 }
@@ -34,37 +35,26 @@ pub(crate) enum WorkerMsg {
 pub(crate) struct WorkerHandle {
 	sender: Sender<WorkerMsg>,
 	thread: Option<JoinHandle<()>>,
-	gate: Arc<PresentGate>,
-	resize_seq: u64,
-	/// A resize was forwarded whose frame still waits for the go-ahead.
-	gate_pending: bool,
-	latest_size: Arc<AtomicU64>,
+	/// The window's newest size, applied by its next frame.
+	pub(crate) size: SizeSlot,
 	/// Keeps the winit window alive until the main thread drops it (some
 	/// platforms need windows destroyed on the event loop thread).
 	_window: Arc<Window>,
 }
 
 impl WorkerHandle {
-	pub(crate) fn spawn(mut entry: WindowEntry, gpu: Gpu, proxy: EventLoopProxy<UserEvent>) -> Result<Self> {
+	pub(crate) fn spawn(entry: WindowEntry, gpu: Gpu, proxy: EventLoopProxy<UserEvent>) -> Result<Self> {
 		let window = entry.window.clone();
-		let size = entry.surface_size();
-		let latest_size = Arc::new(AtomicU64::new(pack_size(size.0, size.1)));
-		entry.latest_size = Some(latest_size.clone());
-		let gate = Arc::new(PresentGate::default());
-		entry.present_gate = Some(gate.clone());
+		let size = entry.size.clone();
 		let (sender, receiver) = mpsc::channel();
-		let name = format!("purple window {:?}", window.id());
 		let thread = thread::Builder::new()
-			.name(name)
+			.name(format!("purple window {:?}", window.id()))
 			.spawn(move || run(entry, gpu, receiver, proxy))
 			.map_err(|e| Error::Window(format!("could not start window thread: {e}")))?;
 		Ok(Self {
 			sender,
 			thread: Some(thread),
-			gate,
-			resize_seq: 0,
-			gate_pending: false,
-			latest_size,
+			size,
 			_window: window,
 		})
 	}
@@ -72,31 +62,6 @@ impl WorkerHandle {
 	pub(crate) fn send(&self, msg: WorkerMsg) {
 		// Fails only if the thread already ended; it reports that itself.
 		let _ = self.sender.send(msg);
-	}
-
-	/// Forward a resize without waiting: the window thread reconfigures and
-	/// draws right away, but holds the frame back until [`Self::release_resize`]
-	/// (see [`PresentGate`]).
-	pub(crate) fn resize(&mut self, width: u32, height: u32) {
-		self.resize_seq += 1;
-		let seq = self.resize_seq;
-		// Published before sending, so a frame already in flight on the
-		// window thread sees it is stale.
-		self.latest_size.store(pack_size(width, height), Ordering::Release);
-		self.send(WorkerMsg::Resize(width, height, seq));
-		self.gate_pending = true;
-	}
-
-	pub(crate) fn resize_pending(&self) -> bool {
-		self.gate_pending
-	}
-
-	/// Let frames for every resize forwarded so far reach the screen, and
-	/// wait (briefly) for one to be presented (see [`PresentGate`]).
-	pub(crate) fn release_resize(&mut self) {
-		if std::mem::take(&mut self.gate_pending) {
-			self.gate.release_and_wait(self.resize_seq);
-		}
 	}
 
 	/// Ask the thread to stop and wait for it (at most about one frame).
@@ -134,13 +99,13 @@ fn run(entry: WindowEntry, gpu: Gpu, receiver: Receiver<WorkerMsg>, proxy: Event
 	let mut entry = entry;
 	entry.use_thread_renderer();
 	let mut app = AppContext::new(gpu);
-	let mut redraw = true;
+	let free_running = entry.free_running();
+	let mut redraw = false;
 
 	'run: loop {
-		// Continuous windows (or a pending redraw) just collect what has
-		// arrived; otherwise sleep until something happens.
+		// Sleep until something happens, unless drawing in a loop.
 		let mut messages = Vec::new();
-		if !(entry.continuous || redraw) {
+		if !(free_running || redraw) {
 			match receiver.recv() {
 				Ok(msg) => messages.push(msg),
 				Err(_) => break,
@@ -154,26 +119,13 @@ fn run(entry: WindowEntry, gpu: Gpu, receiver: Receiver<WorkerMsg>, proxy: Event
 			}
 		}
 
-		// Only the newest resize matters: each one reconfigures the surface,
-		// which waits for the whole GPU to go idle.
-		let last_resize = messages.iter().rposition(|m| matches!(m, WorkerMsg::Resize(..)));
-		for (i, msg) in messages.into_iter().enumerate() {
+		for msg in messages {
 			match msg {
-				WorkerMsg::Resize(width, height, seq) => {
-					if Some(i) != last_resize {
-						continue;
-					}
-					entry.gate_seq = seq;
-					let out = entry.handle(&mut app, WinEvent::Resized(width, height));
-					redraw |= out.redraw;
-					if out.close {
-						forward(&mut app, &proxy);
-						break 'run;
-					}
-				}
 				WorkerMsg::Event(event) => {
 					let out = entry.handle(&mut app, event);
-					redraw |= out.redraw;
+					if out.redraw && !entry.continuous {
+						entry.window.request_redraw();
+					}
 					if out.close {
 						forward(&mut app, &proxy);
 						break 'run;
@@ -184,22 +136,22 @@ fn run(entry: WindowEntry, gpu: Gpu, receiver: Receiver<WorkerMsg>, proxy: Event
 			}
 		}
 
-		if entry.continuous || redraw {
+		if free_running || redraw {
 			redraw = false;
 			let out = entry.frame(&mut app);
 			forward(&mut app, &proxy);
 			if out.close {
 				break;
 			}
-			if !out.presented && !out.stale {
+			if out.presented == Presented::No {
 				// Occluded or minimized: don't spin.
 				thread::sleep(Duration::from_millis(8));
 			}
-		} else {
-			// e.g. a resize to the same size: no frame, but don't keep the
-			// main thread waiting for one.
-			entry.finish_gate();
-			forward(&mut app, &proxy);
+			// A frame dropped for a newer size isn't redrawn right away: winit
+			// sends `RedrawRequested` for that resize.
+			if entry.continuous && !free_running && out.presented != Presented::Stale {
+				entry.window.request_redraw();
+			}
 		}
 	}
 }

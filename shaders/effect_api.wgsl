@@ -16,8 +16,12 @@ struct PurpleEffect {
 @group(0) @binding(2) var<uniform> purple: PurpleEffect;
 
 // Filtered read of the source at `uv` (0..1), clamped at the edges.
+// The source texture may be allocated larger than `source_size`, so `uv`
+// is mapped onto the part in use, half a pixel in from its edges.
 fn source_sample(uv: vec2f) -> vec4f {
-	return textureSampleLevel(purple_source, purple_sampler, uv, 0.0);
+	let pixel = clamp(uv * purple.source_size, vec2f(0.5), purple.source_size - vec2f(0.5));
+	let texture_uv = pixel / vec2f(textureDimensions(purple_source));
+	return textureSampleLevel(purple_source, purple_sampler, texture_uv, 0.0);
 }
 
 // Exact read of one source pixel, clamped to the source bounds.

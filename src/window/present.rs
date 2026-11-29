@@ -19,16 +19,28 @@ impl Presenter {
 		});
 		let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
 			label: Some("purple present"),
-			entries: &[wgpu::BindGroupLayoutEntry {
-				binding: 0,
-				visibility: wgpu::ShaderStages::FRAGMENT,
-				ty: wgpu::BindingType::Texture {
-					sample_type: wgpu::TextureSampleType::Float { filterable: false },
-					view_dimension: wgpu::TextureViewDimension::D2,
-					multisampled: false,
+			entries: &[
+				wgpu::BindGroupLayoutEntry {
+					binding: 0,
+					visibility: wgpu::ShaderStages::FRAGMENT,
+					ty: wgpu::BindingType::Texture {
+						sample_type: wgpu::TextureSampleType::Float { filterable: false },
+						view_dimension: wgpu::TextureViewDimension::D2,
+						multisampled: false,
+					},
+					count: None,
 				},
-				count: None,
-			}],
+				wgpu::BindGroupLayoutEntry {
+					binding: 1,
+					visibility: wgpu::ShaderStages::FRAGMENT,
+					ty: wgpu::BindingType::Buffer {
+						ty: wgpu::BufferBindingType::Uniform,
+						has_dynamic_offset: false,
+						min_binding_size: None,
+					},
+					count: None,
+				},
+			],
 		});
 		let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
 			label: Some("purple present"),
@@ -64,14 +76,46 @@ impl Presenter {
 		Self { pipeline, layout }
 	}
 
-	pub(crate) fn bind_group(&self, device: &wgpu::Device, source: &wgpu::TextureView) -> wgpu::BindGroup {
+	/// The canvas-size uniform for one window (see [`write_size`](Self::write_size)).
+	pub(crate) fn size_buffer(device: &wgpu::Device) -> wgpu::Buffer {
+		device.create_buffer(&wgpu::BufferDescriptor {
+			label: Some("purple present size"),
+			size: 16,
+			usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+			mapped_at_creation: false,
+		})
+	}
+
+	/// Set the part of the canvas texture that is shown. Lands before the
+	/// next submit.
+	pub(crate) fn write_size(queue: &wgpu::Queue, buffer: &wgpu::Buffer, width: u32, height: u32) {
+		let mut bytes = [0u8; 16];
+		bytes[..4].copy_from_slice(&width.to_le_bytes());
+		bytes[4..8].copy_from_slice(&height.to_le_bytes());
+		queue.write_buffer(buffer, 0, &bytes);
+	}
+
+	/// Bind a canvas texture and its size uniform. Only needed again when
+	/// the canvas reallocates its texture.
+	pub(crate) fn bind_group(
+		&self,
+		device: &wgpu::Device,
+		source: &wgpu::TextureView,
+		size: &wgpu::Buffer,
+	) -> wgpu::BindGroup {
 		device.create_bind_group(&wgpu::BindGroupDescriptor {
 			label: Some("purple present"),
 			layout: &self.layout,
-			entries: &[wgpu::BindGroupEntry {
-				binding: 0,
-				resource: wgpu::BindingResource::TextureView(source),
-			}],
+			entries: &[
+				wgpu::BindGroupEntry {
+					binding: 0,
+					resource: wgpu::BindingResource::TextureView(source),
+				},
+				wgpu::BindGroupEntry {
+					binding: 1,
+					resource: size.as_entire_binding(),
+				},
+			],
 		})
 	}
 

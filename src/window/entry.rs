@@ -1,10 +1,9 @@
 //! One window's state and the logic both run modes share: opening it,
 //! applying events, running a frame and presenting it.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Condvar, Mutex};
-use std::time::Duration;
 
 use crosslog::prelude::{error, warn};
 #[cfg(not(target_arch = "wasm32"))]
@@ -32,20 +31,21 @@ pub(crate) struct WindowEntry {
 	/// Non-sRGB view of the surface format; the canvas is already sRGB-encoded.
 	view_format: wgpu::TextureFormat,
 	presenter: Arc<Presenter>,
+	/// The canvas texture and size, bound for the present shader. Rebuilt
+	/// only when the canvas reallocates its texture (`present_texture`
+	/// changes); other resizes just update the size uniform.
 	present_source: wgpu::BindGroup,
+	present_size: wgpu::Buffer,
+	present_texture: vello_gpu::TextureId,
 	canvas: Canvas,
 	input: Input,
 	handler: Box<dyn WindowHandler>,
 	pub(crate) continuous: bool,
 	last_frame: Instant,
-	/// Threaded mode: the size the main thread has most recently told this
-	/// window about (see [`pack_size`]), possibly still in the channel.
-	/// Frames drawn for any other size are dropped instead of presented.
-	pub(crate) latest_size: Option<Arc<AtomicU64>>,
-	/// Threaded mode: frames wait here before presenting until the main
-	/// thread has released resize number `gate_seq` (0: nothing to wait for).
-	pub(crate) present_gate: Option<Arc<PresentGate>>,
-	pub(crate) gate_seq: u64,
+	/// The newest size winit reported. Written by the event loop, applied
+	/// at the start of the next frame, so a burst of resizes costs one
+	/// surface reconfigure. A frame drawn for any other size is dropped.
+	pub(crate) size: SizeSlot,
 	/// A swapchain image was dropped without presenting. wgpu's Vulkan
 	/// backend can't hand it back (discarding is a no-op), so the surface
 	/// must be reconfigured before acquiring again, or after two of these
@@ -53,85 +53,26 @@ pub(crate) struct WindowEntry {
 	needs_configure: bool,
 }
 
-/// Holds a window thread's first frame after a resize until the event loop
-/// has finished handling that resize.
-///
-/// On Wayland (GNOME etc.) winit draws the window decorations itself, on
-/// the event loop thread, after the `Resized` callback returns. They are
-/// subsurfaces that update when our surface next commits, i.e. when we
-/// present. Presenting the new-size frame before winit has redrawn them
-/// shows it inside the old frame and shadow, offset when resizing from
-/// the top or left. So the main thread releases the gate on its next
-/// wakeup after `about_to_wait`, when winit has redrawn them.
-///
-/// The main thread then waits (briefly) for that frame to be presented
-/// before handling more events. Otherwise, during a drag, resizes arrive
-/// faster than the window can reconfigure and redraw, every frame is
-/// already stale when it's ready, and the window never updates.
-#[derive(Default)]
-pub(crate) struct PresentGate {
-	state: Mutex<GateState>,
-	changed: Condvar,
-}
+/// A window's newest size, shared between the event loop and the thread
+/// that draws the window (the same thread in single-thread mode).
+#[derive(Clone, Default)]
+pub(crate) struct SizeSlot(Arc<AtomicU64>);
 
-#[derive(Default)]
-struct GateState {
-	/// Frames for resizes up to this number may be presented.
-	released: u64,
-	/// The window thread has presented (or given up on) a frame for
-	/// resizes up to this number.
-	finished: u64,
-}
-
-impl PresentGate {
-	/// Never stall a window thread longer than this (e.g. a busy event loop).
-	const RELEASE_TIMEOUT: Duration = Duration::from_millis(50);
-	/// Never stall the event loop longer than this (e.g. a hidden window).
-	#[cfg_attr(not(threaded), allow(dead_code))]
-	const FINISH_TIMEOUT: Duration = Duration::from_millis(50);
-
-	fn state(&self) -> std::sync::MutexGuard<'_, GateState> {
-		self.state.lock().unwrap_or_else(|e| e.into_inner())
+impl SizeSlot {
+	pub(crate) fn set(&self, width: u32, height: u32) {
+		self.0.store((width as u64) << 32 | height as u64, Ordering::Release);
 	}
 
-	/// Main thread: let frames for resizes up to `seq` through, then wait
-	/// until one has been presented.
-	#[cfg_attr(not(threaded), allow(dead_code))]
-	pub(crate) fn release_and_wait(&self, seq: u64) {
-		let mut state = self.state();
-		state.released = state.released.max(seq);
-		self.changed.notify_all();
-		let (state, _) = self
-			.changed
-			.wait_timeout_while(state, Self::FINISH_TIMEOUT, |s| s.finished < seq)
-			.unwrap_or_else(|e| e.into_inner());
-		drop(state);
+	fn get(&self) -> (u32, u32) {
+		let packed = self.0.load(Ordering::Acquire);
+		((packed >> 32) as u32, packed as u32)
 	}
-
-	fn wait_released(&self, seq: u64) {
-		let state = self.state();
-		let (state, _) = self
-			.changed
-			.wait_timeout_while(state, Self::RELEASE_TIMEOUT, |s| s.released < seq)
-			.unwrap_or_else(|e| e.into_inner());
-		drop(state);
-	}
-
-	fn finish(&self, seq: u64) {
-		let mut state = self.state();
-		state.finished = state.finished.max(seq);
-		self.changed.notify_all();
-	}
-}
-
-pub(crate) fn pack_size(width: u32, height: u32) -> u64 {
-	(width as u64) << 32 | height as u64
 }
 
 /// A window event reduced to plain data, so it can be sent to a window's thread.
+/// Resizes go through [`SizeSlot`] instead.
 #[derive(Clone, Debug)]
 pub(crate) enum WinEvent {
-	Resized(u32, u32),
 	CloseRequested,
 	Focused(bool),
 	CursorMoved(Point),
@@ -142,11 +83,10 @@ pub(crate) enum WinEvent {
 }
 
 impl WinEvent {
-	/// `None` for events purple ignores (and for `RedrawRequested`, which
-	/// each run mode handles itself).
+	/// `None` for events purple ignores (and for `Resized` and
+	/// `RedrawRequested`, which each run mode handles itself).
 	pub(crate) fn from_winit(event: &WindowEvent) -> Option<Self> {
 		Some(match event {
-			WindowEvent::Resized(size) => Self::Resized(size.width.max(1), size.height.max(1)),
 			WindowEvent::CloseRequested => Self::CloseRequested,
 			WindowEvent::Focused(focused) => Self::Focused(*focused),
 			WindowEvent::CursorMoved { position, .. } => Self::CursorMoved(Point::new(position.x, position.y)),
@@ -166,12 +106,8 @@ pub(crate) struct Outcome {
 	pub(crate) close: bool,
 	/// Draw a frame soon (only matters for non-continuous windows).
 	pub(crate) redraw: bool,
-	/// A frame reached the screen (false when the surface was occluded,
-	/// timed out or had to be reconfigured).
-	pub(crate) presented: bool,
-	/// The frame was dropped because a resize is on its way: draw again
-	/// right away instead of backing off.
-	pub(crate) stale: bool,
+	/// What became of the frame (frames only).
+	pub(crate) presented: Presented,
 }
 
 impl WindowEntry {
@@ -179,35 +115,31 @@ impl WindowEntry {
 	pub(crate) fn open(
 		event_loop: &ActiveEventLoop,
 		gpu: &Gpu,
-		presenter_for: &mut dyn FnMut(wgpu::TextureFormat) -> Arc<Presenter>,
+		presenters: &mut HashMap<wgpu::TextureFormat, Arc<Presenter>>,
 		PendingWindow { config, handler }: PendingWindow,
 	) -> Result<Self> {
 		let (instance, adapter) = gpu.inner.instance.as_ref().ok_or_else(|| {
 			Error::Window("this Gpu was made with Gpu::from_wgpu and has no instance to create surfaces with".into())
 		})?;
+		#[allow(unused_mut)]
+		let mut attributes = window_attributes(&config);
+		#[cfg(not(target_arch = "wasm32"))]
+		let adopted_surface: Option<wgpu::Surface<'static>> = None;
 		// WebGL2: the GPU was set up on its own canvas; the first window
 		// takes it over, and there can't be a second.
 		#[cfg(target_arch = "wasm32")]
-		let adopted = gpu.take_web_canvas();
-		#[cfg(target_arch = "wasm32")]
-		if adopted.is_none() && gpu.single_canvas() {
-			return Err(Error::Window(format!(
-				"can't open \"{}\": WebGL2 can only show one window (browsers with WebGPU can show more)",
-				config.title
-			)));
-		}
-		#[cfg(target_arch = "wasm32")]
-		let (adopted_canvas, adopted_surface) = match adopted {
-			Some((canvas, surface)) => (Some(canvas), Some(surface)),
-			None => (None, None),
+		let adopted_surface = {
+			let adopted = gpu.take_web_canvas();
+			if adopted.is_none() && gpu.single_canvas() {
+				return Err(Error::Window(format!(
+					"can't open \"{}\": WebGL2 can only show one window (browsers with WebGPU can show more)",
+					config.title
+				)));
+			}
+			let (canvas, surface) = adopted.unzip();
+			attributes = web::place_canvas(attributes, config.canvas_id.as_deref(), canvas)?;
+			surface
 		};
-		#[cfg(not(target_arch = "wasm32"))]
-		let adopted_surface: Option<wgpu::Surface<'static>> = None;
-
-		#[cfg(target_arch = "wasm32")]
-		let attributes = window_attributes(&config, adopted_canvas)?;
-		#[cfg(not(target_arch = "wasm32"))]
-		let attributes = window_attributes(&config)?;
 		let window = Arc::new(
 			event_loop
 				.create_window(attributes)
@@ -271,9 +203,17 @@ impl WindowEntry {
 		gpu.configure_surface(&surface, &surface_config);
 
 		let canvas = gpu.create_canvas(width, height)?;
-		let presenter = presenter_for(view_format);
-		let present_source = presenter.bind_group(gpu.device(), canvas.texture().view());
+		let presenter = presenters
+			.entry(view_format)
+			.or_insert_with(|| Arc::new(Presenter::new(gpu.device(), view_format)))
+			.clone();
+		let present_size = Presenter::size_buffer(gpu.device());
+		Presenter::write_size(gpu.queue(), &present_size, width, height);
+		let present_source = presenter.bind_group(gpu.device(), canvas.texture().view(), &present_size);
+		let present_texture = canvas.texture().id();
 		window.request_redraw();
+		let size = SizeSlot::default();
+		size.set(width, height);
 
 		Ok(Self {
 			window,
@@ -282,21 +222,16 @@ impl WindowEntry {
 			view_format,
 			presenter,
 			present_source,
+			present_size,
+			present_texture,
 			canvas,
 			input: Input::default(),
 			handler,
 			continuous: config.continuous,
 			last_frame: Instant::now(),
-			latest_size: None,
-			present_gate: None,
-			gate_seq: 0,
+			size,
 			needs_configure: false,
 		})
-	}
-
-	#[cfg_attr(not(threaded), allow(dead_code))]
-	pub(crate) fn surface_size(&self) -> (u32, u32) {
-		(self.surface_config.width, self.surface_config.height)
 	}
 
 	/// Move rendering onto the current thread's renderer. The canvas is
@@ -307,31 +242,21 @@ impl WindowEntry {
 		self.canvas.use_thread_core();
 	}
 
-	/// Apply one event: update input, resize, or ask the handler about closing.
+	/// Continuous with vsync off: frames aren't paced by the display, so
+	/// a window thread draws in a loop instead of waiting for
+	/// `RedrawRequested`.
+	#[cfg_attr(not(threaded), allow(dead_code))]
+	pub(crate) fn free_running(&self) -> bool {
+		self.continuous && self.surface_config.present_mode == wgpu::PresentMode::AutoNoVsync
+	}
+
+	/// Apply one event: update input, or ask the handler about closing.
 	pub(crate) fn handle(&mut self, app: &mut AppContext, event: WinEvent) -> Outcome {
 		let mut out = Outcome {
 			redraw: true,
 			..Default::default()
 		};
 		match event {
-			WinEvent::Resized(width, height) => {
-				// Wayland sends same-size configures (focus changes etc.), and
-				// reconfiguring waits for the GPU to go idle, stalling every window.
-				if (width, height) == (self.surface_config.width, self.surface_config.height) {
-					out.redraw = false;
-					return out;
-				}
-				let device = app.gpu().device();
-				self.surface_config.width = width;
-				self.surface_config.height = height;
-				app.gpu().configure_surface(&self.surface, &self.surface_config);
-				self.needs_configure = false;
-				if let Err(e) = self.canvas.resize(width, height) {
-					error!("purple: could not resize window canvas: {e}");
-				}
-				self.present_source = self.presenter.bind_group(device, self.canvas.texture().view());
-				self.with_context(app, 0.0, &mut out.close, |handler, ctx| handler.resized(ctx));
-			}
 			WinEvent::CloseRequested => {
 				let mut close = false;
 				self.with_context(app, 0.0, &mut out.close, |handler, ctx| {
@@ -353,19 +278,20 @@ impl WindowEntry {
 		out
 	}
 
-	/// Run the handler's frame, then flush and present the canvas.
+	/// Apply the newest size, run the handler's frame, then flush and
+	/// present the canvas.
 	pub(crate) fn frame(&mut self, app: &mut AppContext) -> Outcome {
+		let mut out = Outcome::default();
+		self.apply_size(app, &mut out.close);
+		if out.close {
+			return out;
+		}
 		let now = Instant::now();
 		let delta = now.duration_since(self.last_frame).as_secs_f64();
 		self.last_frame = now;
-		let mut out = Outcome::default();
 		self.with_context(app, delta, &mut out.close, |handler, ctx| handler.frame(ctx));
 		self.input.end_frame();
-		match self.present(app.gpu()) {
-			Presented::Yes => out.presented = true,
-			Presented::Stale => out.stale = true,
-			Presented::No => {}
-		}
+		out.presented = self.present(app.gpu());
 		out
 	}
 
@@ -387,31 +313,41 @@ impl WindowEntry {
 		f(&mut *self.handler, &mut ctx);
 	}
 
-	/// Flush the canvas and copy it onto the surface.
-	/// Tell the main thread the frame for the last resize is done with
-	/// (presented, or not presentable right now).
-	pub(crate) fn finish_gate(&mut self) {
-		if let Some(gate) = &self.present_gate
-			&& self.gate_seq != 0
-		{
-			gate.finish(std::mem::take(&mut self.gate_seq));
-		}
-	}
-
-	/// Whether the main thread has told us about a size other than the
-	/// surface's, i.e. a resize is still on its way through the channel.
+	/// Whether the window has been resized since the surface was configured.
 	fn resize_pending(&self) -> bool {
-		self.latest_size.as_ref().is_some_and(|latest| {
-			latest.load(Ordering::Acquire) != pack_size(self.surface_config.width, self.surface_config.height)
-		})
+		self.size.get() != (self.surface_config.width, self.surface_config.height)
 	}
 
-	fn present(&mut self, gpu: &Gpu) -> Presented {
-		// Don't wait for an image just to throw it away. The pending drawing
-		// stays in the canvas (or is discarded by the resize).
-		if self.resize_pending() {
-			return Presented::Stale;
+	/// Resize the surface and canvas to the newest size, if it changed.
+	/// Wayland sends same-size configures (focus changes etc.), and
+	/// reconfiguring waits for the GPU to go idle, stalling every window.
+	fn apply_size(&mut self, app: &mut AppContext, close: &mut bool) {
+		if !self.resize_pending() {
+			return;
 		}
+		let (width, height) = self.size.get();
+		self.surface_config.width = width;
+		self.surface_config.height = height;
+		app.gpu().configure_surface(&self.surface, &self.surface_config);
+		self.needs_configure = false;
+		if let Err(e) = self.canvas.resize(width, height) {
+			error!("purple: could not resize window canvas: {e}");
+		}
+		let gpu = app.gpu();
+		let canvas_size = self.canvas.size();
+		Presenter::write_size(gpu.queue(), &self.present_size, canvas_size.width, canvas_size.height);
+		let texture = self.canvas.texture();
+		if texture.id() != self.present_texture {
+			self.present_texture = texture.id();
+			self.present_source = self
+				.presenter
+				.bind_group(gpu.device(), texture.view(), &self.present_size);
+		}
+		self.with_context(app, 0.0, close, |handler, ctx| handler.resized(ctx));
+	}
+
+	/// Flush the canvas and copy it onto the surface.
+	fn present(&mut self, gpu: &Gpu) -> Presented {
 		if std::mem::take(&mut self.needs_configure) {
 			gpu.configure_surface(&self.surface, &self.surface_config);
 		}
@@ -435,7 +371,6 @@ impl WindowEntry {
 					}
 					_ => {}
 				}
-				self.finish_gate();
 				return Presented::No;
 			}
 		};
@@ -458,29 +393,23 @@ impl WindowEntry {
 		if let Err(e) = self.canvas.flush_then(|encoder| presenter.draw(encoder, &view, source)) {
 			error!("purple: rendering failed: {e}");
 		}
-		if let Some(gate) = &self.present_gate
-			&& self.gate_seq != 0
-		{
-			gate.wait_released(self.gate_seq);
-		}
 		self.window.pre_present_notify();
 		gpu.present(frame);
-		self.finish_gate();
 		Presented::Yes
 	}
 }
 
-enum Presented {
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Presented {
 	Yes,
+	/// Occluded, timed out or reconfigured: nothing to show on right now.
+	#[default]
 	No,
 	/// Dropped: drawn for a size the window no longer has.
 	Stale,
 }
 
-fn window_attributes(
-	config: &WindowConfig,
-	#[cfg(target_arch = "wasm32")] adopted: Option<web_sys::HtmlCanvasElement>,
-) -> Result<winit::window::WindowAttributes> {
+fn window_attributes(config: &WindowConfig) -> winit::window::WindowAttributes {
 	let mut attrs = Window::default_attributes()
 		.with_title(config.title.as_str())
 		.with_inner_size(PhysicalSize::new(config.size.width, config.size.height))
@@ -490,11 +419,7 @@ fn window_attributes(
 	if let Some(min) = config.min_size {
 		attrs = attrs.with_min_inner_size(PhysicalSize::new(min.width, min.height));
 	}
-	#[cfg(target_arch = "wasm32")]
-	{
-		attrs = web::place_canvas(attrs, config.canvas_id.as_deref(), adopted)?;
-	}
-	Ok(attrs)
+	attrs
 }
 
 #[cfg(target_arch = "wasm32")]

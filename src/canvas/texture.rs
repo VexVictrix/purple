@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use vello_gpu::TextureId;
+use vello_gpu::{RectU16, TextureId, TextureRegion};
 
 use super::pixels::{AsPixels, PixelBuffer};
 use crate::gpu::{CANVAS_FORMAT, Gpu};
@@ -11,9 +11,14 @@ use crate::{Error, Result};
 ///
 /// Cheap to clone (it's an `Arc`). It stays registered with the renderer
 /// until the last clone is dropped. Contents are premultiplied RGBA8.
+///
+/// A canvas's texture may be allocated larger than the canvas (so resizing
+/// rarely reallocates): [`Texture::size`] is the part in use, at the
+/// top-left of the [`wgpu_texture`](Texture::wgpu_texture).
 #[derive(Clone)]
 pub struct Texture {
 	inner: Arc<TextureInner>,
+	size: Dimensions<u32>,
 }
 
 struct TextureInner {
@@ -21,7 +26,8 @@ struct TextureInner {
 	id: TextureId,
 	texture: wgpu::Texture,
 	view: wgpu::TextureView,
-	size: Dimensions<u32>,
+	/// The allocated size.
+	extent: Dimensions<u32>,
 }
 
 impl Drop for TextureInner {
@@ -61,9 +67,38 @@ impl Texture {
 				id,
 				texture,
 				view,
-				size,
+				extent: size,
 			}),
+			size,
 		})
+	}
+
+	/// The same texture, using only its top-left `size` (at most the extent).
+	pub(crate) fn with_size(&self, size: Dimensions<u32>) -> Self {
+		debug_assert!(size.width <= self.extent().width && size.height <= self.extent().height);
+		Self {
+			inner: self.inner.clone(),
+			size,
+		}
+	}
+
+	/// The allocated size, at least [`Texture::size`].
+	pub fn extent(&self) -> Dimensions<u32> {
+		self.inner.extent
+	}
+
+	/// The part vello should sample.
+	pub(crate) fn region(&self) -> TextureRegion {
+		if self.size == self.extent() {
+			TextureRegion::Full
+		} else {
+			TextureRegion::Rect(RectU16 {
+				x0: 0,
+				y0: 0,
+				x1: self.size.width as u16,
+				y1: self.size.height as u16,
+			})
+		}
 	}
 
 	/// Create a texture holding a copy of `pixels`.
@@ -138,16 +173,17 @@ impl Texture {
 		crate::gpu::readback::read_texture(&self.inner.gpu, &self.inner.texture, self.size()).await
 	}
 
+	/// The size in use (see [`Texture::extent`] for the allocated size).
 	pub fn size(&self) -> Dimensions<u32> {
-		self.inner.size
+		self.size
 	}
 
 	pub fn width(&self) -> u32 {
-		self.inner.size.width
+		self.size.width
 	}
 
 	pub fn height(&self) -> u32 {
-		self.inner.size.height
+		self.size.height
 	}
 
 	/// The id vello uses to sample this texture in image paints.
@@ -160,7 +196,8 @@ impl Texture {
 		&self.inner.texture
 	}
 
-	/// A view of the whole texture, for custom passes.
+	/// A view of the whole allocated texture, for custom passes (only the
+	/// top-left [`Texture::size`] is in use).
 	pub fn view(&self) -> &wgpu::TextureView {
 		&self.inner.view
 	}

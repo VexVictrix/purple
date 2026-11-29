@@ -2,8 +2,8 @@ use std::sync::{Arc, Mutex};
 
 use wgpu::naga;
 
+use crate::canvas::Texture;
 use crate::gpu::{CANVAS_FORMAT, Gpu};
-use crate::prim::Dimensions;
 use crate::{Error, Result};
 
 /// The bindings and helpers effects can use: `source_sample(uv)`,
@@ -221,13 +221,9 @@ impl Effect {
 	}
 
 	/// Record the effect: read `source`, overwrite every pixel of `target`.
-	pub(crate) fn encode(
-		&self,
-		encoder: &mut wgpu::CommandEncoder,
-		source: (&wgpu::TextureView, Dimensions<u32>),
-		target: (&wgpu::TextureView, Dimensions<u32>),
-		params: &[u8],
-	) {
+	/// Both may be allocated larger than their size; only their top-left
+	/// [`Texture::size`] is read or written.
+	pub(crate) fn encode(&self, encoder: &mut wgpu::CommandEncoder, source: &Texture, target: &Texture, params: &[u8]) {
 		let inner = &*self.inner;
 		let device = inner.gpu.device();
 		let queue = inner.gpu.queue();
@@ -253,9 +249,15 @@ impl Effect {
 		// Queue writes land before the next submit, which the caller does
 		// right after encoding, so reusing these buffers is safe.
 		let mut builtin = [0u8; 16];
-		for (i, v) in [target.1.width, target.1.height, source.1.width, source.1.height]
-			.into_iter()
-			.enumerate()
+		let (source_size, target_size) = (source.size(), target.size());
+		for (i, v) in [
+			target_size.width,
+			target_size.height,
+			source_size.width,
+			source_size.height,
+		]
+		.into_iter()
+		.enumerate()
 		{
 			builtin[i * 4..i * 4 + 4].copy_from_slice(&(v as f32).to_le_bytes());
 		}
@@ -270,7 +272,7 @@ impl Effect {
 			entries: &[
 				wgpu::BindGroupEntry {
 					binding: 0,
-					resource: wgpu::BindingResource::TextureView(source.0),
+					resource: wgpu::BindingResource::TextureView(source.view()),
 				},
 				wgpu::BindGroupEntry {
 					binding: 1,
@@ -294,10 +296,11 @@ impl Effect {
 		let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
 			label: Some("purple effect"),
 			color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-				view: target.0,
+				view: target.view(),
 				depth_slice: None,
 				resolve_target: None,
 				ops: wgpu::Operations {
+					// Beyond `target_size` the texture holds nothing in use.
 					load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
 					store: wgpu::StoreOp::Store,
 				},
@@ -307,6 +310,10 @@ impl Effect {
 			occlusion_query_set: None,
 			multiview_mask: None,
 		});
+		// The full-screen triangle (and so `uv`) spans just the part in use.
+		let (width, height) = (target_size.width, target_size.height);
+		pass.set_viewport(0.0, 0.0, width as f32, height as f32, 0.0, 1.0);
+		pass.set_scissor_rect(0, 0, width, height);
 		pass.set_pipeline(&inner.pipeline);
 		pass.set_bind_group(0, &source_group, &[]);
 		pass.set_bind_group(1, &params_group, &[]);
