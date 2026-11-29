@@ -82,9 +82,9 @@ Goal: `create_window` returns an id, and any window can be changed at runtime.
 - [x] `run` returns `Err` only for fatal startup failures (no GPU, no event loop).
 - [x] Window-open failures are already returned by `create_window` (Phase 1). Remove
       the "stash the first error and return it at exit" path from the runner.
-- [ ] Handler panics: wrap each handler call in `catch_unwind`. A panicking window is
+- [x] Handler panics: wrap each handler call in `catch_unwind`. A panicking window is
       logged and closed, `is_open(id)` turns false, and the other windows keep running.
-- [ ] Restore the full WebGL2 "only one window" message.
+- [x] Restore the full WebGL2 "only one window" message.
 
 ## Phase 3 — Explicit frame pacing (2.7, D6)
 - [ ] `enum Redraw { OnDemand, Continuous, TargetFps(f64) }` in `config.rs`, replacing

@@ -9,6 +9,7 @@
 //! - Same-size changes are skipped: Wayland sends them (e.g. on focus
 //!   changes), and reconfiguring a surface waits for the GPU to go idle.
 
+use std::panic::{self, AssertUnwindSafe};
 use std::sync::Arc;
 
 use crosslog::prelude::{error, warn};
@@ -79,7 +80,10 @@ impl WindowState {
 		let adopted_surface = {
 			let adopted = gpu.take_web_canvas();
 			if adopted.is_none() && gpu.single_canvas() {
-				return Err(Error::Window("WebGL2 can only show one window".into()));
+				return Err(Error::Window(format!(
+					"can't open \"{}\": WebGL2 can only show one window (browsers with WebGPU can show more)",
+					config.title
+				)));
 			}
 			let (canvas, surface) = adopted.unzip();
 			attributes = super::web::place_canvas(attributes, config.canvas_id.as_deref(), canvas)?;
@@ -280,6 +284,9 @@ impl WindowState {
 		gpu.present(frame);
 	}
 
+	/// Call the handler. If it panics, the panic is logged and the window
+	/// closes after this callback; other windows keep running. (Only where
+	/// panics unwind: not on the web, where a panic aborts.)
 	fn with_context(
 		&mut self,
 		app: &mut AppContext,
@@ -294,9 +301,21 @@ impl WindowState {
 			canvas: &mut self.canvas,
 			input: &self.input,
 			delta,
-			close,
+			close: &mut *close,
 		};
-		f(&mut *self.handler, &mut ctx);
+		let handler = &mut *self.handler;
+		// The window is closed right after a panic, so nothing observes
+		// the handler or canvas half-updated.
+		let result = panic::catch_unwind(AssertUnwindSafe(|| f(handler, &mut ctx)));
+		if let Err(payload) = result {
+			let message = payload
+				.downcast_ref::<&str>()
+				.copied()
+				.or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+				.unwrap_or("(no message)");
+			error!("purple: window {:?} closed: its handler panicked: {message}", self.id);
+			*close = true;
+		}
 	}
 
 	/// Apply a change queued through [`WindowRef`](super::WindowRef).
