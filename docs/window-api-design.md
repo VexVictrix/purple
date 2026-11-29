@@ -153,8 +153,12 @@ Both are used:
   - An initializer captures its own clone (`let game = game.clone(); move |w| …`).
   - Risk: deadlocks if code locks two `Shared`s in different orders across threads.
     The scoped API makes this harder, but not impossible.
-- **Messages** for notifications: `app.window(id).send(ScoreChanged(10))`, received
-  as an event on the target window's thread: `w.on.message += |ctx, msg: &ScoreChanged| …`.
+- **Messages** for notifications: `app.window(id).send(ScoreChanged(10))` (or
+  `ctx.window().send(..)` for itself), received after the current callback as an event
+  on the target window's thread. **One event per message type:**
+  `*w.on.message::<ScoreChanged>() += |ctx, msg| …` (the `*` is needed because
+  `message` is a method; `.add(..)` works without it). Messages to a closed window,
+  or of a type nobody listens to, are dropped. Message types are `MaybeSend`.
   No locks, clear ownership, and the same model can later reach web workers
   without shared memory (with serialization added then).
 
@@ -243,11 +247,12 @@ on native until it uses an `Arc` or creates the value inside the initializer.
 
 ## Still open
 
-1. **`var!` shape:** `var!(ctx, name)`, a multi-var binding form, or drop it (see above).
-2. **A catch-all event** (`w.on.any += |ctx, event| match event { … }`) for people
+1. **Nicer `+=` for messages?** `*w.on.message::<T>() += …` needs the `*`. A
+   field-style alternative (e.g. `w.on.message(|ctx, msg: &T| …)`, with `T` from the
+   closure's annotation) would avoid it, at the cost of a second way to add listeners.
+2. **`var!` shape:** `var!(ctx, name)`, a multi-var binding form, or drop it (see above).
+3. **A catch-all event** (`w.on.any += |ctx, event| match event { … }`) for people
    who prefer one closure per window, which lets plain local variables be shared
    without vars?
-3. **Message typing:** one `message` event per message type (`w.on.message::<T>()`),
-   or one event receiving `&dyn Any` to downcast?
 4. **Lifecycle events:** `closed`, `suspended`/`resumed` (the latter only if mobile
    or browser tab hiding is in scope).

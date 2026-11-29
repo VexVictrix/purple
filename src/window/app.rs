@@ -158,13 +158,27 @@ impl Runner {
 	/// Take over windows opened during the callback, apply queued commands,
 	/// and exit when asked to or when no window is left.
 	fn after_callback(&mut self, event_loop: &ActiveEventLoop) {
-		let Some(state) = self.state.as_mut() else { return };
-		let opened = std::mem::take(&mut state.opened);
-		let commands = std::mem::take(&mut state.commands);
-		for window in opened {
-			self.by_winit.insert(window.window.id(), window.id);
-			self.windows.insert(window.id, window);
+		// Delivering a message runs listeners, which can queue more commands
+		// (or open windows), so keep going until nothing is left.
+		loop {
+			let Some(state) = self.state.as_mut() else { return };
+			let opened = std::mem::take(&mut state.opened);
+			let commands = std::mem::take(&mut state.commands);
+			if opened.is_empty() && commands.is_empty() {
+				break;
+			}
+			for window in opened {
+				self.by_winit.insert(window.window.id(), window.id);
+				self.windows.insert(window.id, window);
+			}
+			self.apply(event_loop, commands);
 		}
+		if self.windows.is_empty() {
+			event_loop.exit();
+		}
+	}
+
+	fn apply(&mut self, event_loop: &ActiveEventLoop, commands: Vec<Command>) {
 		for command in commands {
 			match command {
 				Command::Close(id) => self.close(id),
@@ -178,10 +192,16 @@ impl Runner {
 						window.apply(&state.gpu, setting);
 					}
 				}
+				Command::Send(id, envelope) => {
+					let (Some(window), Some(state)) = (self.windows.get_mut(&id), self.state.as_mut()) else {
+						continue;
+					};
+					let mut app = AppContext { event_loop, state };
+					if (envelope.deliver)(window, &mut app, envelope.payload) {
+						self.close(id);
+					}
+				}
 			}
-		}
-		if self.windows.is_empty() {
-			event_loop.exit();
 		}
 	}
 }

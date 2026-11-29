@@ -1,32 +1,51 @@
 //! Two independent windows: animated shapes and CPU-drawn pixels.
 //!
 //! - Shapes window: hold the left mouse button to drag the ball,
-//!   N opens another shapes window, Esc closes the window.
+//!   N opens another shapes window, Space flashes the pixels window,
+//!   Esc closes the window.
 //! - Pixels window: a 128x128 PixelBuffer redrawn on the CPU each frame,
 //!   uploaded, and scaled up with nearest-neighbour sampling.
+//!
+//! Between windows: every shapes window counts its ball's bounces in one
+//! `Shared` counter that the pixels window shows, and Space sends the pixels
+//! window a `Pulse` message.
 //!
 //! Set PURPLE_EXIT_AFTER_FRAMES=n to quit automatically (used for testing).
 
 use purple::prelude::*;
 
+/// Sent to the pixels window to make it flash.
+struct Pulse;
+
+/// What every shapes window shares: one counter, and where to send pulses.
+#[derive(Clone)]
+struct Links {
+	bounces: Shared<u32>,
+	pixels: WindowId,
+}
+
 fn main() {
 	Purple::run(|app| {
+		let bounces = Shared::new(0u32);
+		let shown = bounces.clone();
+		let pixels = app
+			.create_window(
+				WindowConfig::new().with_title("purple: pixels").with_size(512, 512),
+				move |w| pixels(w, shown),
+			)
+			.expect("could not open the pixels window");
+		let links = Links { bounces, pixels };
 		app.create_window(
-			WindowConfig::new().with_title("purple: shapes (N = new window, Esc = close)"),
-			shapes,
+			WindowConfig::new().with_title("purple: shapes (N = new window, Space = pulse, Esc = close)"),
+			move |w| shapes(w, links),
 		)
 		.expect("could not open the shapes window");
-		app.create_window(
-			WindowConfig::new().with_title("purple: pixels").with_size(512, 512),
-			pixels,
-		)
-		.expect("could not open the pixels window");
 	})
 	.unwrap();
 }
 
 /// A window initializer can be a plain function, so N can open more of them.
-fn shapes(w: &mut WindowSetup) {
+fn shapes(w: &mut WindowSetup, links: Links) {
 	let radius = 30.0;
 	let pos = w.var(Point::new(200, 150));
 	let vel = w.var(Vec2::new(240, 180));
@@ -34,13 +53,18 @@ fn shapes(w: &mut WindowSetup) {
 	// Shaped once here; only the frame listener uses it, so it just moves in.
 	let title = TextLayout::new(w.gpu().fonts(), "purple", &TextStyle::new(30.0, Color::WHITE).bold());
 
-	w.on.key_down += |ctx, key| match key.key {
+	let for_keys = links.clone();
+	w.on.key_down += move |ctx, key| match key.key {
 		Key::Escape => ctx.close(),
+		Key::Space if !key.repeat => {
+			ctx.app().window(for_keys.pixels).send(Pulse);
+		}
 		Key::KeyN if !key.repeat => {
 			let config = WindowConfig::new()
 				.with_title("purple: another window")
 				.with_size(480, 320);
-			if let Err(e) = ctx.create_window(config, shapes) {
+			let links = for_keys.clone();
+			if let Err(e) = ctx.create_window(config, move |w| shapes(w, links)) {
 				eprintln!("could not open another window: {e}");
 			}
 		}
@@ -57,11 +81,17 @@ fn shapes(w: &mut WindowSetup) {
 			_ => {
 				let (p, v) = ctx.vars.get2_mut(pos, vel);
 				*p += *v * dt;
+				let mut bounced = false;
 				if p.x < radius || p.x > size.width - radius {
 					v.x = -v.x;
+					bounced = true;
 				}
 				if p.y < radius || p.y > size.height - radius {
 					v.y = -v.y;
+					bounced = true;
+				}
+				if bounced {
+					links.bounces.with(|b| *b += 1);
 				}
 				p.x = p.x.clamp(radius, (size.width - radius).max(radius));
 				p.y = p.y.clamp(radius, (size.height - radius).max(radius));
@@ -108,11 +138,15 @@ fn shapes(w: &mut WindowSetup) {
 
 /// A 128x128 PixelBuffer redrawn on the CPU each frame, uploaded, and scaled
 /// up with nearest-neighbour sampling.
-fn pixels(w: &mut WindowSetup) {
+fn pixels(w: &mut WindowSetup, bounces: Shared<u32>) {
 	let mut buffer = PixelBuffer::new(128, 128);
 	let texture = w.gpu().create_texture(128, 128).unwrap();
 	let time = w.var(0.0f64);
 	let frames = w.var(0u64);
+	let flash = w.var(0.0f64);
+
+	// A pulse from a shapes window: flash for half a second.
+	*w.on.message::<Pulse>() += move |ctx, _pulse| ctx[flash] = 0.5;
 
 	w.on.key_down += |ctx, key| {
 		if key.key == Key::Escape {
@@ -124,6 +158,7 @@ fn pixels(w: &mut WindowSetup) {
 	w.on.frame += move |ctx| {
 		exit_after_frames(ctx, frames);
 		ctx[time] += ctx.delta();
+		ctx[flash] = (ctx[flash] - ctx.delta()).max(0.0);
 
 		// "CPU rendering": write pixels straight into the buffer.
 		let t = ctx[time];
@@ -146,11 +181,18 @@ fn pixels(w: &mut WindowSetup) {
 		let scale = (size.width / 128.0).min(size.height / 128.0);
 		let offset_x = (size.width - 128.0 * scale) / 2.0;
 		let offset_y = (size.height - 128.0 * scale) / 2.0;
-		ctx.canvas.clear(Color::BLACK);
+		let flash = (ctx[flash] * 2.0 * 255.0) as u8;
+		ctx.canvas.clear(Color::rgb(flash, flash, flash));
 		ctx.canvas.draw_texture_with(
 			&texture,
 			Affine::IDENTITY.translate(offset_x, offset_y).scale(scale),
 			ImageOptions::pixelated(),
+		);
+		let label = format!("{} bounces", bounces.get());
+		ctx.canvas.text(
+			&label,
+			&TextStyle::new(20.0, Color::WHITE).bold(),
+			Affine::IDENTITY.translate(16, 12),
 		);
 	};
 }

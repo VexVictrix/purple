@@ -18,7 +18,7 @@ use winit::dpi::PhysicalSize;
 use winit::event_loop::ActiveEventLoop;
 use winit::window::{Fullscreen, Window};
 
-use super::context::{CallbackFlags, Setting};
+use super::context::{CallbackFlags, Payload, Setting};
 use super::event::WindowInput;
 use super::listeners::Listen;
 use super::on::WindowEvents;
@@ -375,6 +375,26 @@ impl WindowState {
 		self.window.pre_present_notify();
 		gpu.present(frame);
 		true
+	}
+
+	/// Fire the `message::<T>()` event with a message sent to this window.
+	/// Returns `true` if the window should close.
+	pub(crate) fn deliver<T: 'static>(&mut self, app: &mut AppContext, payload: Payload) -> bool {
+		let message = payload
+			.downcast::<T>()
+			.expect("an envelope's deliver function matches its payload's type");
+		let mut flags = CallbackFlags::default();
+		self.fire(
+			app,
+			0.0,
+			&mut flags,
+			|on| &mut on.message::<T>().0,
+			|l, ctx| l(ctx, &message),
+		);
+		if self.redraw == Redraw::OnDemand && !flags.close {
+			self.window.request_redraw();
+		}
+		flags.close
 	}
 
 	/// Fire one of the window's events: call its listeners with a context.

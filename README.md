@@ -89,6 +89,9 @@ set it up, and returns its `WindowId`, or the error if it couldn't be opened.
   be used together (`for p in &ctx.vars[points] { ctx.canvas.fill(…) }`).
 - **Changing windows:** `ctx.window().set_title("Paused").set_size(640, 480);` or
   `app.window(id)` for any window.
+- **Between windows:** `Shared<T>` for data several windows read and write
+  (`score.with(|s| *s += 1)`), and typed messages for notifications:
+  `app.window(id).send(Pulse)`, received with `*w.on.message::<Pulse>() += |ctx, pulse| …`.
 
 Without a window:
 

@@ -172,8 +172,8 @@ the API. Steps, each its own commit with the resize example still at 0 mismatche
     like `ctx.is_open(id)`.
   - Inside a listener, its own event's `len()` is 0 (the list is taken out while firing).
     Documented on `Event::len`.
-- [ ] **5f. `Shared<T>`:** `Arc<Mutex<T>>` inside, `with(|t| …)`, `T: Send`.
-- [ ] **5g. Messages:** `app.window(id).send(msg)`, received as an event on the target
+- [x] **5f. `Shared<T>`:** `Arc<Mutex<T>>` inside, `with(|t| …)`, `T: Send`.
+- [x] **5g. Messages:** `app.window(id).send(msg)`, received as an event on the target
       window.
 - [ ] **5h. Optional extras** once the above feels right: `var!`, `state!`, a catch-all
       event, lifecycle events (open questions 2, 3 and 5 in the design doc).

@@ -16,6 +16,7 @@ pub mod listeners;
 pub mod on;
 mod pacing;
 mod present;
+pub mod shared;
 mod state;
 pub mod vars;
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
@@ -27,6 +28,7 @@ pub use context::{AppContext, MaybeSend, WindowContext, WindowId, WindowRef, Win
 pub use event::{Key, KeyEvent, LogicalKey, Modifiers, MouseButton, NamedKey, ScrollDelta};
 pub use input::{ButtonState, Input};
 pub use listeners::{Event, IntoListen, Listen, Subscription};
-pub use on::WindowEvents;
+pub use on::{MessageEvent, MessageListener, WindowEvents};
 pub use pacing::Redraw;
+pub use shared::Shared;
 pub use vars::{Var, Vars};

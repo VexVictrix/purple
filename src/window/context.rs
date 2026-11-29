@@ -46,7 +46,22 @@ pub(crate) enum Command {
 	Close(WindowId),
 	Exit,
 	Set(WindowId, Setting),
+	Send(WindowId, Envelope),
 }
+
+/// A message on its way to a window. `deliver` knows the message's type,
+/// so the window can fire the matching event.
+pub(crate) struct Envelope {
+	pub(crate) payload: Payload,
+	pub(crate) deliver: fn(&mut WindowState, &mut AppContext, Payload) -> bool,
+}
+
+/// A message's value, type-erased. `Send` where windows have their own
+/// threads, since messages cross them there.
+#[cfg(threaded)]
+pub(crate) type Payload = Box<dyn std::any::Any + Send>;
+#[cfg(not(threaded))]
+pub(crate) type Payload = Box<dyn std::any::Any>;
 
 /// A change to an open window, made after the current callback.
 pub(crate) enum Setting {
@@ -194,6 +209,19 @@ impl WindowRef<'_> {
 
 	pub fn close(&mut self) {
 		self.commands.push(Command::Close(self.id));
+	}
+
+	/// Send `message` to the window: its [`message::<T>()`](super::WindowEvents::message)
+	/// listeners get it after the current callback. Dropped if the window is
+	/// closed or nobody listens to `T`. `MaybeSend`, since messages cross
+	/// threads where windows have their own.
+	pub fn send<T: MaybeSend + 'static>(&mut self, message: T) -> &mut Self {
+		let envelope = Envelope {
+			payload: Box::new(message),
+			deliver: WindowState::deliver::<T>,
+		};
+		self.commands.push(Command::Send(self.id, envelope));
+		self
 	}
 }
 

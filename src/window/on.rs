@@ -1,8 +1,13 @@
 //! A window's events: `w.on.frame += |ctx| …`, `ctx.on.key_down += |ctx, key| …`.
 
+use std::any::{Any, TypeId};
+use std::collections::HashMap;
+use std::fmt;
+use std::ops::{AddAssign, Deref, DerefMut};
+
 use super::event::{KeyEvent, MouseButton, ScrollDelta};
 use super::listeners::listener_signature;
-use super::{Event, WindowContext};
+use super::{Event, IntoListen, Listen, Subscription, WindowContext};
 use crate::prim::Point;
 
 listener_signature!(
@@ -65,4 +70,87 @@ pub struct WindowEvents {
 	pub scroll: Event<ScrollListener>,
 	/// The window gained (`true`) or lost (`false`) keyboard focus.
 	pub focus: Event<FlagListener>,
+	/// Message events, one per message type (see [`message`](Self::message)).
+	messages: MessageEvents,
+}
+
+impl WindowEvents {
+	/// The event for messages of type `T`, sent to this window with
+	/// `app.window(id).send(value)` (or `ctx.window().send(..)` for itself).
+	///
+	/// ```ignore
+	/// struct Score(u32);
+	/// *w.on.message::<Score>() += |ctx, score| { /* score: &Score */ };
+	/// let sub = w.on.message::<Score>().add(|ctx, score| { … });
+	/// ```
+	///
+	/// (`+=` needs the leading `*` because `message` is a method; `add` doesn't.)
+	/// Messages of a type nobody listens to are dropped.
+	pub fn message<T: 'static>(&mut self) -> &mut MessageEvent<T> {
+		self.messages
+			.0
+			.entry(TypeId::of::<T>())
+			.or_insert_with(|| Box::new(MessageEvent::<T>(Event::default())))
+			.downcast_mut()
+			.expect("message events are stored under their message type's id")
+	}
+}
+
+/// `|ctx, message| …`, for messages of type `T`.
+pub type MessageListener<T> = dyn FnMut(&mut WindowContext<'_>, &T) -> Listen;
+
+/// The event for messages of type `T` (see [`WindowEvents::message`]). Works
+/// like any [`Event`]: `+=`, [`add`](Self::add), and the `Event` methods
+/// through `Deref`. (A separate type, so `T` can be any type, including ones
+/// another event already passes, like `KeyEvent`.)
+#[derive(Debug)]
+pub struct MessageEvent<T: 'static>(pub(crate) Event<MessageListener<T>>);
+
+impl<T: 'static> Deref for MessageEvent<T> {
+	type Target = Event<MessageListener<T>>;
+
+	fn deref(&self) -> &Self::Target {
+		&self.0
+	}
+}
+
+impl<T: 'static> DerefMut for MessageEvent<T> {
+	fn deref_mut(&mut self) -> &mut Self::Target {
+		&mut self.0
+	}
+}
+
+impl<T: 'static, G, R> AddAssign<G> for MessageEvent<T>
+where
+	G: FnMut(&mut WindowContext<'_>, &T) -> R + 'static,
+	R: IntoListen,
+{
+	/// Add a listener for good.
+	fn add_assign(&mut self, mut listener: G) {
+		self.0
+			.push(Box::new(move |ctx, message| listener(ctx, message).into_listen()));
+	}
+}
+
+impl<T: 'static> MessageEvent<T> {
+	/// Add a listener that stays registered while the returned
+	/// [`Subscription`] is kept.
+	pub fn add<G, R>(&mut self, mut listener: G) -> Subscription
+	where
+		G: FnMut(&mut WindowContext<'_>, &T) -> R + 'static,
+		R: IntoListen,
+	{
+		self.0
+			.push_subscribed(Box::new(move |ctx, message| listener(ctx, message).into_listen()))
+	}
+}
+
+/// `Event<MessageListener<T>>`s, keyed by `T`.
+#[derive(Default)]
+struct MessageEvents(HashMap<TypeId, Box<dyn Any>>);
+
+impl fmt::Debug for MessageEvents {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		f.debug_struct("MessageEvents").field("types", &self.0.len()).finish()
+	}
 }
