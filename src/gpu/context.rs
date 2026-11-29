@@ -125,7 +125,7 @@ impl Gpu {
 		}
 		let mut desc = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
 		desc.backends = backends;
-		let instance = wgpu::Instance::new(desc);
+		let instance = create_instance(desc);
 
 		// WebGL2 picks its adapter from a surface, so make a canvas for it.
 		#[cfg(all(target_family = "wasm", target_os = "unknown"))]
@@ -339,6 +339,20 @@ impl Gpu {
 		}
 		Ok(())
 	}
+}
+
+/// `wgpu::Instance::new`, one thread at a time.
+///
+/// Two threads creating Vulkan instances at once crash in the Vulkan loader
+/// (1.4.363) while it loads the NVIDIA ICD (620.73.04): one thread is inside
+/// `vk_icdNegotiateLoaderICDInterfaceVersion`, the other calls a null function
+/// pointer from `vkEnumerateInstanceExtensionProperties`. The Vulkan spec says
+/// instance creation is thread-safe, so this works around a loader/driver bug.
+/// It holds no state; only creation is serialized, not use or drop.
+fn create_instance(desc: wgpu::InstanceDescriptor) -> wgpu::Instance {
+	static CREATE: Mutex<()> = Mutex::new(());
+	let _guard = CREATE.lock().unwrap_or_else(|e| e.into_inner());
+	wgpu::Instance::new(desc)
 }
 
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
