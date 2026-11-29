@@ -1,4 +1,4 @@
-//! One window: its surface, backbuffer canvas, input and handler.
+//! One window: its surface, backbuffer canvas, input, vars and events.
 //!
 //! Resize rules (each one fixed a real bug, keep them):
 //! - A `Resized` event reconfigures the surface and resizes the canvas right
@@ -9,6 +9,7 @@
 //! - Same-size changes are skipped: Wayland sends them (e.g. on focus
 //!   changes), and reconfiguring a surface waits for the GPU to go idle.
 
+use std::any::Any;
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::Arc;
 
@@ -17,11 +18,13 @@ use winit::dpi::PhysicalSize;
 use winit::event_loop::ActiveEventLoop;
 use winit::window::{Fullscreen, Window};
 
-use super::context::Setting;
+use super::context::{CallbackFlags, Setting};
 use super::event::WindowInput;
+use super::listeners::Listen;
+use super::on::WindowEvents;
 use super::pacing::{self, Instant, PacingState, Redraw, Wake};
 use super::present::Presenter;
-use super::{AppContext, Input, WindowConfig, WindowContext, WindowHandler, WindowId};
+use super::{AppContext, Event, Input, Vars, WindowConfig, WindowContext, WindowId, WindowSetup};
 use crate::canvas::Canvas;
 use crate::gpu::Gpu;
 use crate::{Error, Result};
@@ -41,7 +44,8 @@ pub(crate) struct WindowState {
 	present_texture: vello_gpu::TextureId,
 	canvas: Canvas,
 	input: Input,
-	handler: Box<dyn WindowHandler>,
+	vars: Vars,
+	on: WindowEvents,
 	redraw: Redraw,
 	last_frame: Instant,
 	/// The platform says the window can't be seen (`WindowEvent::Occluded`).
@@ -52,13 +56,7 @@ pub(crate) struct WindowState {
 }
 
 impl WindowState {
-	pub(crate) fn open(
-		event_loop: &ActiveEventLoop,
-		gpu: &Gpu,
-		id: WindowId,
-		config: WindowConfig,
-		handler: Box<dyn WindowHandler>,
-	) -> Result<Self> {
+	pub(crate) fn open(event_loop: &ActiveEventLoop, gpu: &Gpu, id: WindowId, config: WindowConfig) -> Result<Self> {
 		let (instance, adapter) = gpu.inner.instance.as_ref().ok_or_else(|| {
 			Error::Window("this Gpu was made with Gpu::from_wgpu and has no instance to create surfaces with".into())
 		})?;
@@ -167,7 +165,8 @@ impl WindowState {
 			present_texture,
 			canvas,
 			input: Input::default(),
-			handler,
+			vars: Vars::new(id.0),
+			on: WindowEvents::default(),
 			redraw: config.redraw,
 			last_frame: Instant::now(),
 			occluded: false,
@@ -175,25 +174,45 @@ impl WindowState {
 		})
 	}
 
-	/// Handle one winit event. Returns `true` if the window should close.
+	/// Run the window's initializer: it creates vars and adds listeners.
+	/// A panic in it is returned as an error (the window is then dropped).
+	pub(crate) fn initialize(&mut self, app: &mut AppContext, init: impl FnOnce(&mut WindowSetup)) -> Result<()> {
+		let mut setup = WindowSetup {
+			on: &mut self.on,
+			vars: &mut self.vars,
+			app: app.reborrow(),
+			id: self.id,
+			window: &self.window,
+			size: self.canvas.size(),
+		};
+		panic::catch_unwind(AssertUnwindSafe(|| init(&mut setup))).map_err(|payload| {
+			Error::Window(format!(
+				"window {:?}: its initializer panicked: {}",
+				self.id,
+				panic_message(&*payload)
+			))
+		})
+	}
+
+	/// Handle one input. Returns `true` if the window should close.
 	pub(crate) fn event(&mut self, app: &mut AppContext, input: WindowInput) -> bool {
-		let mut close = false;
+		let mut flags = CallbackFlags::default();
+		let flags = &mut flags;
 		match input {
-			WindowInput::Resized(size) => self.resize(app, size.width, size.height, &mut close),
+			WindowInput::Resized(size) => self.resize(app, size.width, size.height, flags),
 			WindowInput::Redraw => {
 				// Not every size change sends `Resized`: when
 				// `request_inner_size` applies the size immediately (always on
 				// Wayland) winit sends no event. So check before every frame.
 				let size = self.window.inner_size();
-				self.resize(app, size.width, size.height, &mut close);
-				if !close {
-					self.frame(app, &mut close);
+				self.resize(app, size.width, size.height, flags);
+				if !flags.close {
+					self.frame(app, flags);
 				}
 			}
 			WindowInput::CloseRequested => {
-				let mut accept = true;
-				self.with_context(app, 0.0, &mut close, |h, ctx| accept = h.close_requested(ctx));
-				close |= accept;
+				self.fire(app, 0.0, flags, |on| &mut on.close_requested, |l, ctx| l(ctx));
+				flags.close |= !flags.keep_open;
 			}
 			WindowInput::Occluded(occluded) => {
 				self.occluded = occluded;
@@ -203,23 +222,52 @@ impl WindowState {
 					self.window.request_redraw();
 				}
 			}
-			WindowInput::Focused(focused) => self.input.focus(focused),
-			WindowInput::CursorMoved(position) => self.input.cursor_moved(position),
-			WindowInput::CursorLeft => self.input.cursor_left(),
-			WindowInput::Mouse { button, pressed } => self.input.mouse_input(button, pressed),
-			WindowInput::Scroll(delta) => self.input.scroll(delta),
-			WindowInput::Key(key) => self.input.keyboard(key),
+			WindowInput::Focused(focused) => {
+				self.input.focus(focused);
+				self.fire(app, 0.0, flags, |on| &mut on.focus, |l, ctx| l(ctx, focused));
+			}
+			WindowInput::CursorMoved(position) => {
+				self.input.cursor_moved(position);
+				self.fire(app, 0.0, flags, |on| &mut on.mouse_moved, |l, ctx| l(ctx, position));
+			}
+			WindowInput::CursorLeft => {
+				self.input.cursor_left();
+				self.fire(app, 0.0, flags, |on| &mut on.mouse_left, |l, ctx| l(ctx));
+			}
+			WindowInput::Mouse { button, pressed } => {
+				self.input.mouse_input(button, pressed);
+				if pressed {
+					self.fire(app, 0.0, flags, |on| &mut on.mouse_down, |l, ctx| l(ctx, button));
+				} else {
+					self.fire(app, 0.0, flags, |on| &mut on.mouse_up, |l, ctx| l(ctx, button));
+				}
+			}
+			WindowInput::Scroll(delta) => {
+				self.input.scroll(delta);
+				self.fire(app, 0.0, flags, |on| &mut on.scroll, |l, ctx| l(ctx, delta));
+			}
+			WindowInput::Key(key) => {
+				self.input.keyboard(key.clone());
+				if key.pressed {
+					self.fire(app, 0.0, flags, |on| &mut on.key_down, |l, ctx| l(ctx, &key));
+					if let Some(text) = &key.text {
+						self.fire(app, 0.0, flags, |on| &mut on.text, |l, ctx| l(ctx, text));
+					}
+				} else {
+					self.fire(app, 0.0, flags, |on| &mut on.key_up, |l, ctx| l(ctx, &key));
+				}
+			}
 			WindowInput::Modifiers(modifiers) => self.input.set_modifiers(modifiers),
 		}
 		// Input arrived: an on-demand window should show its effect.
-		if self.redraw == Redraw::OnDemand && !close {
+		if self.redraw == Redraw::OnDemand && !flags.close {
 			self.window.request_redraw();
 		}
-		close
+		flags.close
 	}
 
 	/// Reconfigure the surface and resize the canvas, right away.
-	fn resize(&mut self, app: &mut AppContext, width: u32, height: u32, close: &mut bool) {
+	fn resize(&mut self, app: &mut AppContext, width: u32, height: u32, flags: &mut CallbackFlags) {
 		let (width, height) = (width.max(1), height.max(1));
 		if (width, height) == (self.surface_config.width, self.surface_config.height) {
 			return;
@@ -242,18 +290,19 @@ impl WindowState {
 				.bind_group(gpu.device(), texture.view(), &self.present_size);
 		}
 
-		self.with_context(app, 0.0, close, |h, ctx| h.resized(ctx));
+		let delta = self.last_frame.elapsed().as_secs_f64();
+		self.fire(app, delta, flags, |on| &mut on.resized, |l, ctx| l(ctx));
 		self.window.request_redraw();
 	}
 
-	/// Run the handler, then flush the canvas and show it.
-	fn frame(&mut self, app: &mut AppContext, close: &mut bool) {
+	/// Fire `frame`, then flush the canvas and show it.
+	fn frame(&mut self, app: &mut AppContext, flags: &mut CallbackFlags) {
 		let now = Instant::now();
 		let delta = now.duration_since(self.last_frame).as_secs_f64();
 		self.last_frame = now;
-		self.with_context(app, delta, close, |h, ctx| h.frame(ctx));
+		self.fire(app, delta, flags, |on| &mut on.frame, |l, ctx| l(ctx));
 		self.input.end_frame();
-		if *close {
+		if flags.close {
 			return;
 		}
 		let unavailable = !self.present(app.gpu());
@@ -328,37 +377,44 @@ impl WindowState {
 		true
 	}
 
-	/// Call the handler. If it panics, the panic is logged and the window
-	/// closes after this callback; other windows keep running. (Only where
-	/// panics unwind: not on the web, where a panic aborts.)
-	fn with_context(
+	/// Fire one of the window's events: call its listeners with a context.
+	/// The listeners are taken out of the event meanwhile, so they can add
+	/// or remove listeners (see [`Event`]).
+	///
+	/// If a listener panics, the panic is logged and the window closes after
+	/// this callback; other windows keep running. (Only where panics unwind:
+	/// not on the web, where a panic aborts.)
+	fn fire<F: ?Sized>(
 		&mut self,
 		app: &mut AppContext,
 		delta: f64,
-		close: &mut bool,
-		f: impl FnOnce(&mut dyn WindowHandler, &mut WindowContext),
+		flags: &mut CallbackFlags,
+		event: fn(&mut WindowEvents) -> &mut Event<F>,
+		mut call: impl FnMut(&mut F, &mut WindowContext) -> Listen,
 	) {
+		let mut firing = event(&mut self.on).take();
 		let mut ctx = WindowContext {
+			canvas: &mut self.canvas,
+			input: &self.input,
+			vars: &mut self.vars,
+			on: &mut self.on,
 			app: app.reborrow(),
 			id: self.id,
 			window: &self.window,
-			canvas: &mut self.canvas,
-			input: &self.input,
 			delta,
-			close: &mut *close,
+			flags: &mut *flags,
 		};
-		let handler = &mut *self.handler;
-		// The window is closed right after a panic, so nothing observes
-		// the handler or canvas half-updated.
-		let result = panic::catch_unwind(AssertUnwindSafe(|| f(handler, &mut ctx)));
+		// The window is closed right after a panic, so nothing observes the
+		// listeners, vars or canvas half-updated.
+		let result = panic::catch_unwind(AssertUnwindSafe(|| firing.fire(|listener| call(listener, &mut ctx))));
+		event(&mut self.on).restore(firing);
 		if let Err(payload) = result {
-			let message = payload
-				.downcast_ref::<&str>()
-				.copied()
-				.or_else(|| payload.downcast_ref::<String>().map(String::as_str))
-				.unwrap_or("(no message)");
-			error!("purple: window {:?} closed: its handler panicked: {message}", self.id);
-			*close = true;
+			error!(
+				"purple: window {:?} closed: a listener panicked: {}",
+				self.id,
+				panic_message(&*payload)
+			);
+			flags.close = true;
 		}
 	}
 
@@ -399,4 +455,13 @@ fn present_mode(vsync: bool) -> wgpu::PresentMode {
 	} else {
 		wgpu::PresentMode::AutoNoVsync
 	}
+}
+
+/// The message of a panic payload, if it has one.
+fn panic_message(payload: &(dyn Any + Send)) -> &str {
+	payload
+		.downcast_ref::<&str>()
+		.copied()
+		.or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+		.unwrap_or("(no message)")
 }

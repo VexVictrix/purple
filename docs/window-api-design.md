@@ -136,10 +136,10 @@ vars as `&mut` locals at once) is the real win.
 Plus the default: everything a window registered is dropped when it closes.
 
 ### `WindowHandler` trait
-The public trait goes away. The old `create_window(config, |ctx| …)` frame closure
-needs a decision (see open questions), because Rust can't tell
-`|ctx: &mut WindowContext|` and `|w: &mut WindowSetup|` apart through one generic
-`create_window`. Examples get ported to closures and vars.
+Removed, along with the old `create_window(config, |ctx| …)` frame-closure shorthand:
+`create_window(config, |w| …)` is the only form. An initializer can be a plain
+function (`fn shapes(w: &mut WindowSetup)`), so `ctx.create_window(config, shapes)`
+opens more of the same window.
 
 ## Between windows
 
@@ -243,14 +243,11 @@ on native until it uses an `Arc` or creates the value inside the initializer.
 
 ## Still open
 
-1. **The old frame-closure shorthand:** keep `create_window(config, |ctx| …)` as
-   "one frame listener" under another name (e.g. `create_window_frame`), make it
-   `|w| w.on.frame += …` only, or something else?
-2. **`var!` shape:** `var!(ctx, name)`, a multi-var binding form, or drop it (see above).
-3. **A catch-all event** (`w.on.any += |ctx, event| match event { … }`) for people
+1. **`var!` shape:** `var!(ctx, name)`, a multi-var binding form, or drop it (see above).
+2. **A catch-all event** (`w.on.any += |ctx, event| match event { … }`) for people
    who prefer one closure per window, which lets plain local variables be shared
    without vars?
-4. **Message typing:** one `message` event per message type (`w.on.message::<T>()`),
+3. **Message typing:** one `message` event per message type (`w.on.message::<T>()`),
    or one event receiving `&dyn Any` to downcast?
-5. **Lifecycle events:** `closed`, `suspended`/`resumed` (the latter only if mobile
+4. **Lifecycle events:** `closed`, `suspended`/`resumed` (the latter only if mobile
    or browser tab hiding is in scope).

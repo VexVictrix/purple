@@ -153,7 +153,7 @@ the API. Steps, each its own commit with the resize example still at 0 mismatche
 - [x] **5c. Window input as plain data:** `convert.rs` turns each winit `WindowEvent`
       into a crate-private purple enum, and `state.rs` handles only that. No more
       winit event types in `state.rs`, which is what Phase 7 forwards over a channel.
-- [ ] **5d. Setup, context and events:**
+- [x] **5d. Setup, context and events:**
       - `create_window(config, |w| …)`: the initializer runs once the window and
         canvas exist and gets `w: &mut WindowSetup` (`w.var`, `w.on`, `w.gpu()`,
         size). Bound: `MaybeSend` (`Send` with the `threads` feature on native, no
@@ -165,7 +165,13 @@ the API. Steps, each its own commit with the resize example still at 0 mismatche
         through `Index` on the context.
       - The public `WindowHandler` trait goes away.
       - `resized` gets the real time since the last frame instead of `delta = 0`.
-- [ ] **5e. Port the examples and README** to initializers, vars and events.
+- [x] **5e. Port the examples and README** to initializers, vars and events.
+- Findings from 5d/5e (to address in 5h or later):
+  - `ctx.app()` takes `&mut self`, so it can't share an expression with `ctx[var]` reads
+    (e.g. inside one `println!`). Read into a local first, or add `&self` shorthands
+    like `ctx.is_open(id)`.
+  - Inside a listener, its own event's `len()` is 0 (the list is taken out while firing).
+    Documented on `Event::len`.
 - [ ] **5f. `Shared<T>`:** `Arc<Mutex<T>>` inside, `with(|t| …)`, `T: Send`.
 - [ ] **5g. Messages:** `app.window(id).send(msg)`, received as an event on the target
       window.

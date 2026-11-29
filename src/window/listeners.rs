@@ -7,9 +7,6 @@
 //! Each signature gets its `+=` and `add` from [`listener_signature!`], so
 //! closure parameter types are inferred: `on.key_down += |ctx, key| …`.
 
-// TEMPORARY: window events (plan step 5d) are the first user. Remove then.
-#![cfg_attr(not(test), allow(dead_code, unused_macros))]
-
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -109,7 +106,9 @@ impl<F: ?Sized> fmt::Debug for Event<F> {
 }
 
 impl<F: ?Sized> Event<F> {
-	/// Listeners registered (not counting cancelled ones).
+	/// Listeners registered (not counting cancelled ones). While the event
+	/// is firing, its listeners are taken out, so from inside one of them
+	/// this only counts listeners added during this round.
 	pub fn len(&self) -> usize {
 		self.listeners.iter().filter(|e| !e.is_cancelled()).count()
 	}
@@ -214,7 +213,6 @@ macro_rules! listener_signature {
 		}
 	};
 }
-#[allow(unused_imports)] // TEMPORARY: until step 5d uses it from window events.
 pub(crate) use listener_signature;
 
 #[cfg(test)]

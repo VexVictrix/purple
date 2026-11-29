@@ -44,55 +44,50 @@ fn main() {
 		.with_min_size(64, 64)
 		.with_redraw(redraw)
 		.with_vsync(!has("--no-vsync"));
-	let test = ResizeTest {
-		auto: has("--auto"),
-		..Default::default()
-	};
+	let auto_at_start = has("--auto");
 	Purple::run(move |app| {
-		app.create_window(config, test).expect("could not open the window");
+		app.create_window(config, move |w| resize_test(w, auto_at_start))
+			.expect("could not open the window");
 	})
 	.unwrap();
 }
 
-#[derive(Default)]
-struct ResizeTest {
-	frames: u64,
-	resizes: u64,
-	mismatched_frames: u64,
-	time: f64,
-	auto: bool,
-	auto_time: f64,
-}
+fn resize_test(w: &mut WindowSetup, auto_at_start: bool) {
+	let frames = w.var(0u64);
+	let resizes = w.var(0u64);
+	let mismatched_frames = w.var(0u64);
+	let time = w.var(0.0f64);
+	let auto = w.var(auto_at_start);
+	let auto_time = w.var(0.0f64);
 
-impl WindowHandler for ResizeTest {
-	fn resized(&mut self, ctx: &mut WindowContext) {
-		self.resizes += 1;
+	w.on.resized += move |ctx| {
+		ctx[resizes] += 1;
 		let size = ctx.size();
 		println!(
 			"resize #{:<5} frame {:<6} -> {}x{}",
-			self.resizes, self.frames, size.width, size.height
+			ctx[resizes], ctx[frames], size.width, size.height
 		);
-	}
+	};
 
-	fn frame(&mut self, ctx: &mut WindowContext) {
-		self.frames += 1;
+	w.on.key_down += move |ctx, key| match key.key {
+		Key::Escape => ctx.app().exit(),
+		Key::Space if !key.repeat => ctx[auto] = !ctx[auto],
+		_ => {}
+	};
+
+	w.on.frame += move |ctx| {
+		ctx[frames] += 1;
 		let dt = ctx.delta().min(0.1);
-		self.time += dt;
+		ctx[time] += dt;
 
-		if ctx.input().key(Key::Escape).pressed {
-			ctx.app().exit();
-		}
-		if ctx.input().key(Key::Space).pressed {
-			self.auto = !self.auto;
-		}
 		if let Some(limit) = std::env::var("PURPLE_EXIT_AFTER_FRAMES")
 			.ok()
 			.and_then(|v| v.parse::<u64>().ok())
-			&& self.frames >= limit
+			&& ctx[frames] >= limit
 		{
 			println!(
 				"{} frames, {} resizes, {} mismatched frames",
-				self.frames, self.resizes, self.mismatched_frames
+				ctx[frames], ctx[resizes], ctx[mismatched_frames]
 			);
 			ctx.app().exit();
 		}
@@ -101,18 +96,18 @@ impl WindowHandler for ResizeTest {
 		let window_size = ctx.window_size();
 		let mismatch = (canvas_size.width, canvas_size.height) != (window_size.width, window_size.height);
 		if mismatch {
-			self.mismatched_frames += 1;
+			ctx[mismatched_frames] += 1;
 			eprintln!(
 				"frame {}: canvas {}x{} but window {}x{}",
-				self.frames, canvas_size.width, canvas_size.height, window_size.width, window_size.height
+				ctx[frames], canvas_size.width, canvas_size.height, window_size.width, window_size.height
 			);
 		}
 
 		// Automatic resizing: sweep the size along a Lissajous curve. Requested
 		// after the check above, since it applies from the next frame on.
-		if self.auto {
-			self.auto_time += dt;
-			let t = self.auto_time;
+		if ctx[auto] {
+			ctx[auto_time] += dt;
+			let t = ctx[auto_time];
 			let w = 500.0 + 300.0 * (t * 1.3).sin();
 			let h = 400.0 + 200.0 * (t * 1.9).cos();
 			ctx.window().set_size(w as u32, h as u32);
@@ -124,16 +119,17 @@ impl WindowHandler for ResizeTest {
 			canvas_size.height,
 			window_size.width,
 			window_size.height,
-			self.frames,
-			self.resizes,
-			self.mismatched_frames,
+			ctx[frames],
+			ctx[resizes],
+			ctx[mismatched_frames],
 			ctx.fps(),
-			if self.auto { "on" } else { "off" },
+			if ctx[auto] { "on" } else { "off" },
 		);
+		let bar_time = ctx[time];
 
 		let (w, h) = (canvas_size.width as f64, canvas_size.height as f64);
 		let id = Affine::IDENTITY;
-		let canvas = ctx.canvas();
+		let canvas = &mut ctx.canvas;
 		canvas.clear(if mismatch {
 			Color::rgb(160, 0, 0)
 		} else {
@@ -160,7 +156,7 @@ impl WindowHandler for ResizeTest {
 		canvas.stroke(&line(w, 0.0, 0.0, h), diag, &Stroke::new(2.0), id);
 
 		// Sweeping bar, once across every 2 seconds.
-		let bar_x = (self.time * 0.5).fract() * w;
+		let bar_x = (bar_time * 0.5).fract() * w;
 		canvas.fill(&rect(bar_x - 4.0, 0.0, 8.0, h), Color::rgb(255, 170, 60), id);
 
 		// Centre marker.
@@ -177,5 +173,5 @@ impl WindowHandler for ResizeTest {
 		canvas.stroke(&rect(0.5, 0.5, w - 1.0, h - 1.0), Color::WHITE, &thin, id);
 
 		canvas.text(&info, &TextStyle::new(16.0, Color::WHITE), id.translate(28, 28));
-	}
+	};
 }

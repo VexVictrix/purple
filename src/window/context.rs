@@ -3,8 +3,11 @@ use std::collections::HashSet;
 use winit::event_loop::ActiveEventLoop;
 use winit::window::Window;
 
+use std::ops::{Index, IndexMut};
+
+use super::on::WindowEvents;
 use super::state::WindowState;
-use super::{Input, Redraw, WindowConfig};
+use super::{Input, Redraw, Var, Vars, WindowConfig};
 use crate::Result;
 use crate::canvas::Canvas;
 use crate::gpu::Gpu;
@@ -12,7 +15,7 @@ use crate::prim::Dimensions;
 
 /// Identifies a window for as long as the app runs. Ids are never reused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct WindowId(u64);
+pub struct WindowId(pub(crate) u64);
 
 /// App-wide state that outlives callbacks. [`AppContext`] is a view of it
 /// handed to each callback.
@@ -77,15 +80,29 @@ impl AppContext<'_> {
 		&self.state.gpu
 	}
 
-	/// Open a window now. The window, its surface and canvas exist when
-	/// this returns; the handler's first frame comes after the current
-	/// callback.
+	/// Open a window now and run `init` to set it up. The window, its
+	/// surface and canvas exist when `init` runs; its first frame comes after
+	/// the current callback.
 	///
-	/// `handler` is a [`WindowHandler`], or a closure
-	/// `|ctx: &mut WindowContext| { ... }` called every frame.
-	pub fn create_window(&mut self, config: WindowConfig, handler: impl WindowHandler) -> Result<WindowId> {
+	/// ```ignore
+	/// app.create_window(config, |w| {
+	///     let hits = w.var(0u32);
+	///     w.on.mouse_down += move |ctx, _| ctx[hits] += 1;
+	///     w.on.frame += move |ctx| { /* draw into ctx.canvas */ };
+	/// })?;
+	/// ```
+	///
+	/// Returns an error if the window can't be opened, or if `init` panics.
+	/// `init` must be `Send` where windows run on their own threads (see
+	/// [`MaybeSend`]); what it creates, like vars and listeners, needn't be.
+	pub fn create_window(
+		&mut self,
+		config: WindowConfig,
+		init: impl FnOnce(&mut WindowSetup) + MaybeSend + 'static,
+	) -> Result<WindowId> {
 		let id = WindowId(self.state.next_id);
-		let window = WindowState::open(self.event_loop, &self.state.gpu, id, config, Box::new(handler))?;
+		let mut window = WindowState::open(self.event_loop, &self.state.gpu, id, config)?;
+		window.initialize(self, init)?;
 		self.state.next_id += 1;
 		self.state.live.insert(id);
 		self.state.opened.push(window);
@@ -180,37 +197,105 @@ impl WindowRef<'_> {
 	}
 }
 
-/// What a window does. Implement it on your own type, or pass a closure
-/// (which becomes [`WindowHandler::frame`]).
-pub trait WindowHandler: 'static {
-	/// Called once per frame: read input, draw into `ctx.canvas()`.
-	/// Purple flushes the canvas and shows it afterwards.
-	fn frame(&mut self, ctx: &mut WindowContext);
+/// `Send` where windows run on their own threads (native, with the
+/// `threads` feature), nothing otherwise (the web, or `threads` off).
+/// Bounds a window's initializer: only what the closure captures must be
+/// `Send`; anything it creates lives on the window's thread.
+#[cfg(threaded)]
+pub trait MaybeSend: Send {}
+#[cfg(threaded)]
+impl<T: Send + ?Sized> MaybeSend for T {}
 
-	/// The user asked to close the window. Return `false` to keep it open.
-	fn close_requested(&mut self, _ctx: &mut WindowContext) -> bool {
-		true
-	}
+/// `Send` where windows run on their own threads (native, with the
+/// `threads` feature), nothing otherwise (the web, or `threads` off).
+/// Bounds a window's initializer: only what the closure captures must be
+/// `Send`; anything it creates lives on the window's thread.
+#[cfg(not(threaded))]
+pub trait MaybeSend {}
+#[cfg(not(threaded))]
+impl<T: ?Sized> MaybeSend for T {}
 
-	/// The window (and its canvas, now cleared) changed size.
-	fn resized(&mut self, _ctx: &mut WindowContext) {}
-}
-
-impl<F: FnMut(&mut WindowContext) + 'static> WindowHandler for F {
-	fn frame(&mut self, ctx: &mut WindowContext) {
-		self(ctx)
-	}
-}
-
-/// Everything a window's handler can reach during a callback.
-pub struct WindowContext<'a> {
+/// What a window's initializer gets: create vars, add listeners.
+///
+/// ```ignore
+/// app.create_window(config, |w| {
+///     let pos = w.var(Point::ZERO);
+///     w.on.frame += move |ctx| { let p = ctx[pos]; /* … */ };
+/// })?;
+/// ```
+pub struct WindowSetup<'a> {
+	/// The window's events.
+	pub on: &'a mut WindowEvents,
+	/// The window's variables (also created with [`var`](Self::var)).
+	pub vars: &'a mut Vars,
 	pub(crate) app: AppContext<'a>,
 	pub(crate) id: WindowId,
 	pub(crate) window: &'a Window,
-	pub(crate) canvas: &'a mut Canvas,
-	pub(crate) input: &'a Input,
+	pub(crate) size: Dimensions<u32>,
+}
+
+impl<'a> WindowSetup<'a> {
+	/// Store `value` in the window; read and write it in listeners with
+	/// `ctx[var]` (or `ctx.vars[var]`). See [`Var`].
+	pub fn var<T: 'static>(&mut self, value: T) -> Var<T> {
+		self.vars.insert(value)
+	}
+
+	pub fn id(&self) -> WindowId {
+		self.id
+	}
+
+	/// Inner size in physical pixels (the canvas size).
+	pub fn size(&self) -> Dimensions<u32> {
+		self.size
+	}
+
+	/// Physical pixels per logical pixel.
+	pub fn scale_factor(&self) -> f64 {
+		self.window.scale_factor()
+	}
+
+	pub fn gpu(&self) -> &Gpu {
+		self.app.gpu()
+	}
+
+	/// App-wide access: open and change windows, or quit.
+	pub fn app(&mut self) -> &mut AppContext<'a> {
+		&mut self.app
+	}
+
+	/// Change this window (applied after the current callback).
+	pub fn window(&mut self) -> WindowRef<'_> {
+		let id = self.id;
+		self.app.window(id)
+	}
+}
+
+/// Flags a listener sets for the window to act on after the callback.
+#[derive(Debug, Default)]
+pub(crate) struct CallbackFlags {
+	pub(crate) close: bool,
+	pub(crate) keep_open: bool,
+}
+
+/// Everything a window's listeners can reach during a callback.
+///
+/// The canvas, input, vars and events are fields, so they can be used
+/// together: `for p in &ctx.vars[points] { ctx.canvas.fill(…) }`.
+pub struct WindowContext<'a> {
+	/// This window's backbuffer, the same size as the window in physical pixels.
+	pub canvas: &'a mut Canvas,
+	/// This window's input, collected since the last frame.
+	pub input: &'a Input,
+	/// This window's variables; `ctx[var]` is short for `ctx.vars[var]`.
+	pub vars: &'a mut Vars,
+	/// This window's events, to add or remove listeners.
+	pub on: &'a mut WindowEvents,
+	pub(crate) app: AppContext<'a>,
+	pub(crate) id: WindowId,
+	pub(crate) window: &'a Window,
 	pub(crate) delta: f64,
-	pub(crate) close: &'a mut bool,
+	pub(crate) flags: &'a mut CallbackFlags,
 }
 
 impl<'a> WindowContext<'a> {
@@ -225,15 +310,6 @@ impl<'a> WindowContext<'a> {
 		self.app.window(id)
 	}
 
-	/// This window's backbuffer, the same size as the window in physical pixels.
-	pub fn canvas(&mut self) -> &mut Canvas {
-		self.canvas
-	}
-
-	pub fn input(&self) -> &Input {
-		self.input
-	}
-
 	/// Inner size in physical pixels (the canvas size).
 	pub fn size(&self) -> Dimensions<u32> {
 		self.canvas.size()
@@ -244,7 +320,8 @@ impl<'a> WindowContext<'a> {
 		self.window.scale_factor()
 	}
 
-	/// Seconds since this window's previous frame.
+	/// Seconds since this window's previous frame (in `frame` and `resized`
+	/// listeners; 0 in others).
 	pub fn delta(&self) -> f64 {
 		self.delta
 	}
@@ -263,13 +340,22 @@ impl<'a> WindowContext<'a> {
 	}
 
 	/// Shorthand for `ctx.app().create_window(..)`.
-	pub fn create_window(&mut self, config: WindowConfig, handler: impl WindowHandler) -> Result<WindowId> {
-		self.app.create_window(config, handler)
+	pub fn create_window(
+		&mut self,
+		config: WindowConfig,
+		init: impl FnOnce(&mut WindowSetup) + MaybeSend + 'static,
+	) -> Result<WindowId> {
+		self.app.create_window(config, init)
 	}
 
 	/// Close this window after the current callback.
 	pub fn close(&mut self) {
-		*self.close = true;
+		self.flags.close = true;
+	}
+
+	/// In a `close_requested` listener: don't close after all.
+	pub fn keep_open(&mut self) {
+		self.flags.keep_open = true;
 	}
 
 	/// Draw another frame soon. Needed with [`Redraw::OnDemand`] when
@@ -289,6 +375,22 @@ impl<'a> WindowContext<'a> {
 	pub fn window_size(&self) -> Dimensions<u32> {
 		let size = self.window.inner_size();
 		Dimensions::new(size.width, size.height)
+	}
+}
+
+impl<T: 'static> Index<Var<T>> for WindowContext<'_> {
+	type Output = T;
+
+	/// Short for `ctx.vars[var]`.
+	fn index(&self, var: Var<T>) -> &T {
+		&self.vars[var]
+	}
+}
+
+impl<T: 'static> IndexMut<Var<T>> for WindowContext<'_> {
+	/// Short for `ctx.vars[var]`.
+	fn index_mut(&mut self, var: Var<T>) -> &mut T {
+		&mut self.vars[var]
 	}
 }
 

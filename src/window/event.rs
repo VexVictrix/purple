@@ -75,21 +75,25 @@ pub enum MouseButton {
 	Forward,
 }
 
-/// One key press or release, as plain data.
+/// One key press or release.
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct KeyEvent {
-	pub(crate) key: Key,
-	/// What the key means, without modifiers where the platform can say.
-	pub(crate) logical: LogicalKey,
-	pub(crate) pressed: bool,
-	pub(crate) repeat: bool,
+#[non_exhaustive]
+pub struct KeyEvent {
+	/// The key by position (same on every layout).
+	pub key: Key,
+	/// What the key means in the current layout, without modifiers where
+	/// the platform can say (lowercase characters otherwise).
+	pub logical: LogicalKey,
+	pub pressed: bool,
+	/// An auto-repeat while the key is held.
+	pub repeat: bool,
 	/// Text the press typed, after layout and IME.
-	pub(crate) text: Option<String>,
+	pub text: Option<String>,
 }
 
 /// One scroll, as the device reported it.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) enum ScrollDelta {
+pub enum ScrollDelta {
 	/// Mouse wheels: lines (or rows) to scroll.
 	Lines(Vec2),
 	/// Touchpads and smooth scrolling: physical pixels to scroll.

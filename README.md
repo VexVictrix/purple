@@ -48,20 +48,27 @@ fn main() {
     Purple::run(|app| {
         app.create_window(
             WindowConfig::new().with_title("Hello purple").with_size(800, 600),
-            |ctx: &mut WindowContext| {
-                let size = ctx.size().to_f64();
-                let canvas = ctx.canvas();
-                canvas.clear(Color::rgb(24, 16, 36));
-                canvas.fill(
-                    &circle(size.width / 2.0, size.height / 2.0, 80.0),
-                    Color::rgb(200, 120, 255),
-                    Affine::IDENTITY,
-                );
-                canvas.text(
-                    "Hello, purple",
-                    &TextStyle::new(32.0, Color::WHITE).bold(),
-                    Affine::IDENTITY.translate(24, 24),
-                );
+            |w| {
+                // Window variables: values the window owns, shared by its listeners.
+                let clicks = w.var(0u32);
+
+                w.on.mouse_down += move |ctx, _button| ctx[clicks] += 1;
+
+                w.on.frame += move |ctx| {
+                    let size = ctx.size().to_f64();
+                    let label = format!("Hello, purple ({} clicks)", ctx[clicks]);
+                    ctx.canvas.clear(Color::rgb(24, 16, 36));
+                    ctx.canvas.fill(
+                        &circle(size.width / 2.0, size.height / 2.0, 80.0),
+                        Color::rgb(200, 120, 255),
+                        Affine::IDENTITY,
+                    );
+                    ctx.canvas.text(
+                        &label,
+                        &TextStyle::new(32.0, Color::WHITE).bold(),
+                        Affine::IDENTITY.translate(24, 24),
+                    );
+                };
             },
         )
         .expect("could not open the window");
@@ -70,9 +77,18 @@ fn main() {
 }
 ```
 
-`create_window` opens the window right away and returns its `WindowId`, or the
-error if it couldn't be opened. Use the id to change or close the window later:
-`app.window(id).set_title("Paused").set_size(640, 480);`
+`create_window` opens the window right away, runs the initializer (`|w| …`) to
+set it up, and returns its `WindowId`, or the error if it couldn't be opened.
+
+- **Events:** `w.on.<event> += |ctx, …| …` adds a listener for good;
+  `w.on.<event>.add(…)` returns a `Subscription` that removes it when dropped, and a
+  listener can remove itself by returning `Listen::Stop`. Input can also be polled
+  any time through `ctx.input`.
+- **Window variables:** `w.var(value)` returns a `Copy` handle; read and write it
+  with `ctx[var]`. `ctx.canvas`, `ctx.input` and `ctx.vars` are fields, so they can
+  be used together (`for p in &ctx.vars[points] { ctx.canvas.fill(…) }`).
+- **Changing windows:** `ctx.window().set_title("Paused").set_size(640, 480);` or
+  `app.window(id)` for any window.
 
 Without a window:
 

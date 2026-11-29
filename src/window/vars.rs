@@ -6,9 +6,6 @@
 //! w.on.mouse_down += move |ctx, _| ctx[hits] += 1;
 //! ```
 
-// TEMPORARY: windows (plan step 5d) are the first user. Remove then.
-#![cfg_attr(not(test), allow(dead_code))]
-
 use std::any::{Any, type_name};
 use std::fmt;
 use std::hash::{Hash, Hasher};
