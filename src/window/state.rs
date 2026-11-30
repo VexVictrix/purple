@@ -198,6 +198,18 @@ impl WindowState {
 	pub(crate) fn event(&mut self, app: &AppContext, input: WindowInput) -> bool {
 		let mut flags = CallbackFlags::default();
 		let flags = &mut flags;
+		// User input (not frames, resizes or occlusion, which handle redraws
+		// themselves): an on-demand window shows its effect.
+		let user_input = matches!(
+			input,
+			WindowInput::Focused(_)
+				| WindowInput::CursorMoved(_)
+				| WindowInput::CursorLeft
+				| WindowInput::Mouse { .. }
+				| WindowInput::Scroll(_)
+				| WindowInput::Key(_)
+				| WindowInput::Modifiers(_)
+		);
 		match input {
 			WindowInput::Resized(size) => self.resize(app, size.width, size.height, flags),
 			WindowInput::Redraw => {
@@ -259,8 +271,7 @@ impl WindowState {
 			}
 			WindowInput::Modifiers(modifiers) => self.input.set_modifiers(modifiers),
 		}
-		// Input arrived: an on-demand window should show its effect.
-		if self.redraw == Redraw::OnDemand && !flags.close {
+		if user_input && self.redraw == Redraw::OnDemand && !flags.close {
 			self.window.request_redraw();
 		}
 		flags.close
