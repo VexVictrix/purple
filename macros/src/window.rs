@@ -168,8 +168,6 @@ struct Rewriter {
 	access: Vec<Access>,
 	/// State locals some listener uses.
 	used: HashSet<usize>,
-	/// Rewritten uses inside listeners so far, to see whether a listener used state.
-	listener_uses: usize,
 	errors: Vec<syn::Error>,
 }
 
@@ -182,7 +180,6 @@ impl Rewriter {
 			scopes: Vec::new(),
 			access: Vec::new(),
 			used: HashSet::new(),
-			listener_uses: 0,
 			errors: Vec::new(),
 		}
 	}
@@ -256,7 +253,6 @@ impl Rewriter {
 			}
 			Access::Listener(ctx) => {
 				self.used.insert(id);
-				self.listener_uses += 1;
 				Some(parse_quote_spanned!(span=> #ctx.vars[#ident]))
 			}
 			Access::UnnamedListener(listener) => {
@@ -311,13 +307,12 @@ impl Rewriter {
 			Some(ctx) => Access::Listener(ctx),
 			None => Access::UnnamedListener(closure.span()),
 		});
-		let before = self.listener_uses;
 		self.visit_expr_mut(&mut closure.body);
-		let used_state = self.listener_uses != before;
 		self.access.pop();
 		self.scopes.pop();
-		// It now captures `Var` handles, which it must own.
-		if used_state && closure.capture.is_none() {
+		// Listeners must be `'static`, so one that borrows a local can never
+		// compile: always `move` (it also owns the `Var` handles it uses).
+		if closure.capture.is_none() {
 			closure.capture = Some(Token![move](closure.or1_token.span()));
 		}
 	}
