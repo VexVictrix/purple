@@ -40,7 +40,7 @@ listener_signature!(
 );
 
 /// A window's events. Add listeners with `+=` (for good) or `add` (while
-/// the returned [`Subscription`](super::Subscription) is kept); see
+/// the returned [`Subscription`] is kept); see
 /// [`Event`]. Input state can also be polled any time through `ctx.input`.
 ///
 /// Listeners run on the window's own thread, after `ctx.input` has been
@@ -81,7 +81,7 @@ impl WindowEvents {
 	/// ```ignore
 	/// struct Score(u32);
 	/// *w.on.message::<Score>() += |ctx, score| { /* score: &Score */ };
-	/// let sub = w.on.message::<Score>().add(|ctx, score| { … });
+	/// let sub = w.on.message::<Score>().add(|ctx, score| { /* … */ });
 	/// ```
 	///
 	/// (`+=` needs the leading `*` because `message` is a method; `add` doesn't.)

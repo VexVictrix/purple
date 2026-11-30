@@ -157,9 +157,19 @@ let pixels = pollster::block_on(canvas.read_pixels())?;
 | `application` | The shortest app: `#[purple::application]` and shared `let mut` locals | `cargo run --example application` |
 | `windows` | Several windows sharing data and sending messages | `cargo run --example windows` |
 | `resize` | Resize test bed, written with `#[purple::window]` | `cargo run --example resize -- --auto` |
+| `smoke` | Automated window checks: PASS/FAIL per behaviour, exit code 1 on failure | `cargo run --example smoke` |
 | `effects` | A WESL ripple effect and a WGSL greyscale effect | `cargo run --example effects --features wesl` |
 | `headless` | Drawing without a window and saving a PNG | `cargo run --example headless --features image -- out.png` |
 | `examples/web` | Purple in the browser, WebGPU or WebGL2 | see [Running on the web](#running-on-the-web) |
+
+## Testing
+
+- `cargo test` runs the unit tests, the macro tests and the GPU tests (these need
+  a GPU adapter).
+- `cargo run --example smoke` checks window behaviour in real windows: resizing,
+  panics, closing, messages, frame pacing.
+- [docs/manual-checklist.md](docs/manual-checklist.md) lists what is checked how,
+  and what still needs a person at the screen (keyboard layouts, minimising, the web).
 
 ## Cargo features
 

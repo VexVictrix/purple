@@ -78,7 +78,8 @@ w.on.frame += |ctx| hits += 1;        w.on.frame += move |ctx| ctx.vars[hits] +=
   annotation becomes `w.var::<Type>(…)`).
 - In the initializer, uses become `w.vars[name]` (`w` = the function's first
   parameter); in listeners, `ctx.vars[name]` (`ctx` = the listener's first
-  parameter, whatever it is named). Listeners that use state become `move`.
+  parameter, whatever it is named). Every listener becomes `move` (listeners must be `'static`, so a borrowing one could
+  never compile).
 - **Per-use access**, not one destructure per listener: destructuring would keep
   `ctx.vars` borrowed for the whole body. Per use, `ctx.canvas`, `ctx.input` and the
   app (`ctx.app()`, `ctx.window()`, which take `&self`) stay usable alongside state.

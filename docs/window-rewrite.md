@@ -334,7 +334,7 @@ feature) and swap at the end, so `develop` never breaks.
   event conversion.
 - **GPU tests** (like `tests/resize.rs`): `WindowSurface`-less parts of the runtime —
   `PresentTarget` sync across canvas reallocation.
-- **Manual checklist** (run for inline + threaded, X11 + Wayland, Chrome WebGPU + WebGL2):
+- **Manual checklist** (superseded by [manual-checklist.md](manual-checklist.md); run for inline + threaded, X11 + Wayland, Chrome WebGPU + WebGL2):
   - [ ] Live-resize a window: no stretched frames, no stalls in other windows.
   - [ ] Two windows on monitors with different refresh rates each run at their own rate.
   - [ ] Minimise / occlude: CPU stays low.

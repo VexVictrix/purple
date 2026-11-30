@@ -193,11 +193,22 @@ attribute macros on ordinary functions.
       WGSL struct (`wgsl()`); `apply_effect` / `draw_effect` take it. Verified on the GPU.
 
 ## Phase 6 — Tests & docs for the single-threaded module
-- [ ] Unit tests from phases 3–4 run in CI without a GPU.
-- [ ] Turn the resize example's mismatch counter into a headless-friendly check where
-      possible. A real window needs a display, so this stays a manual/CI-with-display job.
-- [ ] Manual checklist from §6 of the rewrite doc, single-threaded rows.
-- [ ] README + `lib.rs` docs for the new API.
+- [x] CI (`.github/workflows/ci.yml`): formatting, clippy (native and wasm), rustdoc
+      without warnings, and the tests that need no GPU (unit tests from phases 3–5,
+      macro tests, ShaderParams layout, macro compile tests). A third job runs the GPU
+      tests and the window checks under Xvfb with software Vulkan (lavapipe); it is
+      `continue-on-error` until it has passed on GitHub once.
+- [x] Window checks without a person: `examples/smoke.rs` (resizing, panics, closing,
+      opening from a listener, messages, `TargetFps`, `OnDemand`; exit code 1 on
+      failure), and `resize --auto` exits with code 1 on a mismatched frame. The smoke
+      check found that `Redraw::OnDemand` windows redrew continuously (a frame counted as
+      input and requested the next); fixed.
+- [x] Manual checklist: [manual-checklist.md](manual-checklist.md) (what's automated,
+      what needs a person, native and web).
+- [x] README and crate docs: `lib.rs` and `window` module docs with compiled
+      (`no_run`) examples; a Testing section in the README.
+- Also: `#[purple::window]` now makes every listener `move` (a borrowing listener can
+  never be `'static`).
 
 ## Phase 7 — Threads & web workers (D1, 2.8)
 Last, because it's what broke resizing before. The native design is written up in

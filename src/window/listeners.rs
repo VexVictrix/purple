@@ -4,7 +4,7 @@
 //! for good, [`add`](Event) returns a [`Subscription`] that removes it when
 //! dropped, and a listener can remove itself by returning [`Listen::Stop`].
 //!
-//! Each signature gets its `+=` and `add` from [`listener_signature!`], so
+//! Each signature gets its `+=` and `add` from `listener_signature!`, so
 //! closure parameter types are inferred: `on.key_down += |ctx, key| …`.
 
 use std::fmt;

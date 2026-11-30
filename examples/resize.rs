@@ -16,7 +16,8 @@
 //! Args: `--on-demand` (redraw only on input/resize), `--fps N` (at most N
 //!       frames per second), `--no-vsync`.
 //! Env:  `PURPLE_EXIT_AFTER_FRAMES=n` quits after n frames (with `--auto`
-//!       to start with automatic resizing on).
+//!       to start with automatic resizing on), with exit code 1 if any
+//!       frame was mismatched.
 //!
 //! ```sh
 //! cargo run --example resize
@@ -92,6 +93,10 @@ fn resize_test(w: &mut WindowSetup, auto_at_start: bool) {
 				"{} frames, {} resizes, {} mismatched frames",
 				frames, resizes, mismatched_frames
 			);
+			if mismatched_frames > 0 {
+				// A failed check, for scripts and CI.
+				std::process::exit(1);
+			}
 			ctx.app().exit();
 		}
 
