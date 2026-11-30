@@ -1,6 +1,6 @@
 # Procedural macros: design
 
-Status: `#[purple::window]`, `#[purple::main]` and `#[purple::application]` **implemented** (M1–M3); `#[derive(ShaderParams)]` agreed, not implemented. Builds on the window API in
+Status: all four **implemented** (M1–M4). Builds on the window API in
 [window-api-design.md](window-api-design.md). Order of work:
 `#[purple::window]`, then `#[purple::application]` with `#[purple::main]`, then
 `#[derive(ShaderParams)]`.
@@ -161,17 +161,30 @@ fn game(w: &mut WindowSetup) {
 #[derive(ShaderParams)]
 struct Ripple { time: f32, strength: f32, center: Vec2 }
 
-ctx.canvas.apply_effect(&ripple, &Ripple { time, strength: 1.0, center });
+let effect = Effect::new(gpu, &format!("{}{SOURCE}", Ripple::wgsl()))?;
+ctx.canvas.apply_effect(&effect, &Ripple { time, strength: 1.0, center })?;
 ```
-- Lays the struct out by WGSL's **uniform** rules (alignment, `vec3` padding,
-  16-byte struct/array alignment) and writes it as bytes.
-- Generates `const WGSL: &str`: the matching WGSL `struct` declaration, so shaders
-  include it instead of a hand-written copy.
-- `apply_effect` / `draw_effect` accept `&impl ShaderParams` (with `&[u8]` still
-  accepted, or an `.as_bytes()` path).
-- Supported field types: `f32`, `i32`, `u32`, `bool` (as `u32`), purple's `Vec2`
-  and `Color` (as `vec4f`), arrays of those, nested `ShaderParams` structs.
-- `#[shader_params(storage)]` later, for storage-buffer layout.
+- Implements `purple::shader::ShaderField` and `ShaderParams` for the struct.
+  `to_bytes()` lays it out by WGSL's **uniform** rules; `wgsl()` returns the matching
+  WGSL `struct` declarations, nested structs first, each declared once. (A function,
+  not the `const WGSL: &str` first planned: consts can't concatenate the nested
+  declarations.)
+- Offsets are computed by the compiler from each field's `ShaderField::ALIGN` /
+  `SIZE` consts, not by the macro.
+- Nested structs: in a uniform a struct member must be 16-aligned and take a multiple
+  of 16 bytes, and WGSL doesn't pad for you, it rejects the shader. So the generated
+  WGSL puts `@align(16)` / `@size(N)` on such members, and purple lays the bytes out
+  the same way.
+- Field types: `f32`, `i32`, `u32`, `bool` (as `u32`), `[f32/i32/u32; 2..=4]` (as
+  `vec2f`…`vec4u`), `Vec2` and `Point` (`vec2f`), `Color` (`vec4f`, components 0–1 as
+  stored), and other derived structs. An unsupported field type is an error at that
+  field.
+- `apply_effect` / `draw_effect` take `&impl EffectParams`: a derived struct, raw
+  bytes (`&[u8]`, `&Vec<u8>`, `&[u8; N]`), or `&[]` for none.
+- Checked on the GPU: a shader built from the generated declaration reads every field
+  back as a pixel (`tests/effects.rs`).
+- Not yet: WGSL arrays (uniform arrays need a 16-byte element stride; a
+  `#[shader_params(...)]` option could add them), and storage-buffer layout.
 
 ## Open
 1. Whether `#[purple::window]` should also work on a closure passed to

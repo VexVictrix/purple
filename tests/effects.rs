@@ -168,3 +168,63 @@ fn wesl_effects_import_purples_api() {
 	canvas.apply_effect(&invert, &[]).unwrap();
 	assert_eq!(read(&mut canvas).pixel(4, 4), Some([0, 255, 255, 255]));
 }
+
+/// A derived `ShaderParams` struct and its generated WGSL, checked by a real
+/// shader: every field is read back as a channel, so a layout mismatch
+/// between purple and WGSL shows up as wrong pixels (or a rejected shader).
+#[cfg(feature = "macros")]
+#[test]
+fn derived_shader_params_match_wgsl() {
+	#[derive(ShaderParams)]
+	struct Inner {
+		tint: Color,
+	}
+	#[derive(ShaderParams)]
+	struct Small {
+		a: f32,
+	}
+	#[derive(ShaderParams)]
+	struct Params {
+		mix: f32,
+		offset: Vec2,
+		flags: [u32; 3],
+		on: bool,
+		inner: Inner,
+		small: Small,
+		last: f32,
+	}
+
+	let params = Params {
+		mix: 0.2,
+		offset: Vec2::new(0.0, 0.4),
+		flags: [0, 0, 102],
+		on: true,
+		inner: Inner {
+			tint: Color::rgb(0, 153, 0),
+		},
+		small: Small { a: 0.8 },
+		last: 0.2,
+	};
+	let declare = format!("{}@group(1) @binding(0) var<uniform> params: Params;\n", Params::wgsl());
+	let first = format!(
+		"{declare}fn effect(uv: vec2f, pixel: vec2f) -> vec4f {{
+			return vec4f(params.mix, f32(params.flags.z) / 255.0, select(0.0, params.small.a, params.on == 1u), 1.0);
+		}}"
+	);
+	let second = format!(
+		"{declare}fn effect(uv: vec2f, pixel: vec2f) -> vec4f {{
+			return vec4f(params.inner.tint.g, params.offset.y, params.last, 1.0);
+		}}"
+	);
+
+	let gpu = gpu();
+	let mut canvas = gpu.create_canvas(4, 4).unwrap();
+	canvas
+		.apply_effect(&Effect::new(&gpu, &first).unwrap_or_else(|e| panic!("{e}")), &params)
+		.unwrap();
+	assert_eq!(read(&mut canvas).pixel(1, 1), Some([51, 102, 204, 255]));
+	canvas
+		.apply_effect(&Effect::new(&gpu, &second).unwrap_or_else(|e| panic!("{e}")), &params)
+		.unwrap();
+	assert_eq!(read(&mut canvas).pixel(1, 1), Some([153, 102, 51, 255]));
+}

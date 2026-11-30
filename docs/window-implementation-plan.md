@@ -189,8 +189,8 @@ attribute macros on ordinary functions.
       mutability for its queues), so `ctx.app()` / `ctx.window()` can appear in an
       expression that reads `ctx[var]`; that fixed the 5d finding.
 - [x] **M3.** `#[purple::main]` and `#[purple::application]` (shared code).
-- [ ] **M4.** `#[derive(ShaderParams)]` with WGSL uniform layout and a generated
-      WGSL struct; `apply_effect` / `draw_effect` take it.
+- [x] **M4.** `#[derive(ShaderParams)]` with WGSL uniform layout and a generated
+      WGSL struct (`wgsl()`); `apply_effect` / `draw_effect` take it. Verified on the GPU.
 
 ## Phase 6 — Tests & docs for the single-threaded module
 - [ ] Unit tests from phases 3–4 run in CI without a GPU.

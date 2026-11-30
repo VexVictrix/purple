@@ -1,8 +1,9 @@
 //! Procedural macros for purple. Use them through purple (its default
-//! `macros` feature re-exports them): `#[purple::window]`, `#[purple::main]`
-//! and `#[purple::application]`.
+//! `macros` feature re-exports them): `#[purple::window]`, `#[purple::main]`,
+//! `#[purple::application]` and `#[derive(ShaderParams)]`.
 
 mod app;
+mod params;
 mod window;
 
 use proc_macro::TokenStream;
@@ -87,4 +88,25 @@ pub fn main(attr: TokenStream, item: TokenStream) -> TokenStream {
 #[proc_macro_attribute]
 pub fn application(attr: TokenStream, item: TokenStream) -> TokenStream {
 	app::expand_application(attr.into(), item.into()).into()
+}
+
+/// Lay a struct out by WGSL's uniform rules, for an effect's parameters.
+///
+/// ```ignore
+/// #[derive(ShaderParams)]
+/// struct Ripple { time: f32, strength: f32, center: Vec2 }
+///
+/// let effect = Effect::new(gpu, &format!("{}{SOURCE}", Ripple::wgsl()))?;
+/// canvas.apply_effect(&effect, &Ripple { time, strength: 1.0, center })?;
+/// ```
+///
+/// Implements `ShaderField` and `ShaderParams`: `to_bytes()` gives the
+/// uniform buffer's bytes, and `wgsl()` the matching WGSL `struct`
+/// declarations (with `@align`/`@size` where a nested struct needs them),
+/// so the shader can use them instead of a hand-written copy. Fields must be
+/// `ShaderField`s: `f32`, `i32`, `u32`, `bool`, `[f32/i32/u32; 2..=4]`,
+/// `Vec2`, `Point`, `Color`, or other derived structs.
+#[proc_macro_derive(ShaderParams)]
+pub fn derive_shader_params(input: TokenStream) -> TokenStream {
+	params::expand(input.into()).into()
 }

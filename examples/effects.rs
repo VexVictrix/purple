@@ -17,6 +17,15 @@ fn effect(uv: vec2f, pixel: vec2f) -> vec4f {
 	return vec4f(vec3f(grey), c.a);
 }";
 
+/// The ripple's parameters, laid out like `Params` in ripple.wesl
+/// (`RippleParams::wgsl()` would give that declaration).
+#[derive(ShaderParams)]
+struct RippleParams {
+	time: f32,
+	strength: f32,
+	center: [f32; 2],
+}
+
 #[purple::main]
 fn main(app: &AppContext) -> purple::Result<()> {
 	app.create_window(
@@ -32,7 +41,7 @@ fn main(app: &AppContext) -> purple::Result<()> {
 			let greyscale = Effect::new(w.gpu(), GREYSCALE).unwrap();
 
 			let time = w.var(0.0f32);
-			let center = w.var((0.5f32, 0.5f32));
+			let center = w.var([0.5f32, 0.5]);
 			let use_ripple = w.var(true);
 			let use_grey = w.var(false);
 			let frames = w.var(0u64);
@@ -43,7 +52,7 @@ fn main(app: &AppContext) -> purple::Result<()> {
 					&& let Some(m) = ctx.input.mouse()
 				{
 					let size = ctx.size().to_f64();
-					ctx[center] = ((m.x / size.width) as f32, (m.y / size.height) as f32);
+					ctx[center] = [(m.x / size.width) as f32, (m.y / size.height) as f32];
 					ctx[time] = 0.0;
 				}
 			};
@@ -86,11 +95,11 @@ fn main(app: &AppContext) -> purple::Result<()> {
 				);
 
 				if ctx.vars[use_ripple] {
-					let (cx, cy) = ctx.vars[center];
-					let params: Vec<u8> = [ctx.vars[time], 1.0, cx, cy]
-						.iter()
-						.flat_map(|v| v.to_le_bytes())
-						.collect();
+					let params = RippleParams {
+						time: ctx.vars[time],
+						strength: 1.0,
+						center: ctx.vars[center],
+					};
 					ctx.canvas.apply_effect(&ripple, &params).unwrap();
 				}
 				if ctx.vars[use_grey] {

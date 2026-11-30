@@ -2,10 +2,12 @@
 //! [`CustomPass`] for raw wgpu access to a canvas texture.
 
 pub mod effect;
+pub mod params;
 
 pub use effect::{EFFECT_API, Effect, Filter};
 #[cfg(feature = "wesl")]
 pub use effect::{WESL_PACKAGE, wesl_compiler};
+pub use params::{EffectParams, ShaderField, ShaderParams};
 
 use crate::gpu::Gpu;
 use crate::prim::Dimensions;

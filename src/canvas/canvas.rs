@@ -8,7 +8,7 @@ use super::{ImageOptions, Paint, Texture};
 use crate::Result;
 use crate::gpu::{CoreState, Gpu, SharedCore};
 use crate::prim::{Affine, Color, Dimensions};
-use crate::shader::{CustomPass, Effect};
+use crate::shader::{CustomPass, Effect, EffectParams};
 use crate::text::{TextLayout, TextStyle};
 use parley::PositionedLayoutItem;
 
@@ -327,9 +327,10 @@ impl Canvas {
 	/// contents and replaces them. Pending drawing is flushed first.
 	///
 	/// `params` fills the effect's `@group(1) @binding(0)` uniform (padded
-	/// to 16 bytes); pass `&[]` if it has none. Byte layout must match WGSL
-	/// uniform rules, e.g. use `[f32; 4]` chunks.
-	pub fn apply_effect(&mut self, effect: &Effect, params: &[u8]) -> Result<()> {
+	/// to 16 bytes): a `#[derive(ShaderParams)]` struct (laid out for you, see
+	/// [`ShaderParams`](crate::shader::ShaderParams)), raw bytes laid out by
+	/// WGSL's uniform rules, or `&[]` if the effect has none.
+	pub fn apply_effect<P: EffectParams + ?Sized>(&mut self, effect: &Effect, params: &P) -> Result<()> {
 		self.flush()?;
 		let size = self.size();
 		let extent = self.texture.extent();
@@ -350,7 +351,7 @@ impl Canvas {
 				depth_or_array_layers: 1,
 			},
 		);
-		effect.encode(&mut encoder, &scratch, &self.texture, params);
+		effect.encode(&mut encoder, &scratch, &self.texture, &params.effect_bytes());
 		gpu.submit([encoder.finish()]);
 		Ok(())
 	}
@@ -358,7 +359,12 @@ impl Canvas {
 	/// Run `effect` reading `source` (any size; `uv` spans it) and replace
 	/// this canvas's contents with the result. Pending drawing is flushed
 	/// first. If `source` belongs to another canvas, flush that canvas first.
-	pub fn draw_effect(&mut self, effect: &Effect, source: &Texture, params: &[u8]) -> Result<()> {
+	pub fn draw_effect<P: EffectParams + ?Sized>(
+		&mut self,
+		effect: &Effect,
+		source: &Texture,
+		params: &P,
+	) -> Result<()> {
 		if source.id() == self.texture.id() {
 			return self.apply_effect(effect, params);
 		}
@@ -367,7 +373,7 @@ impl Canvas {
 		let mut encoder = gpu.device().create_command_encoder(&wgpu::CommandEncoderDescriptor {
 			label: Some("purple effect"),
 		});
-		effect.encode(&mut encoder, source, &self.texture, params);
+		effect.encode(&mut encoder, source, &self.texture, &params.effect_bytes());
 		gpu.submit([encoder.finish()]);
 		Ok(())
 	}

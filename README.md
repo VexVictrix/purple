@@ -131,6 +131,9 @@ set it up, and returns its `WindowId`, or the error if it couldn't be opened.
   does that plus `#[purple::window]` for a single window. Its argument is a function
   returning the `WindowConfig` (`#[purple::application(window_conf)]`, like
   macroquad), a title string, or nothing for the defaults.
+- **`#[derive(ShaderParams)]`** lays a struct out by WGSL's uniform rules for effect
+  parameters: `canvas.apply_effect(&effect, &Ripple { time, strength, center })`, and
+  `Ripple::wgsl()` gives the matching WGSL `struct` declaration for the shader.
 - **Between windows:** `Shared<T>` for data several windows read and write
   (`score.with(|s| *s += 1)`), and typed messages for notifications:
   `app.window(id).send(Pulse)`, received with `*w.on.message::<Pulse>() += |ctx, pulse| …`.
@@ -164,7 +167,7 @@ let pixels = pollster::block_on(canvas.read_pixels())?;
 |---|---|---|
 | `window` | yes | Windows through winit (`Purple::run`). Without it, purple is headless. |
 | `threads` | yes | Currently ignored: windows run on the main thread while the window module is being rewritten. |
-| `macros` | yes | Procedural macros: `#[purple::application]`, `#[purple::main]`, `#[purple::window]`. |
+| `macros` | yes | Procedural macros: `#[purple::application]`, `#[purple::main]`, `#[purple::window]`, `#[derive(ShaderParams)]`. |
 | `default-font` | yes | Bundle the Inter font (about 300 KB) as the default font. |
 | `wesl` | no | Purple's effect API as a WESL package, plus `shader::wesl_compiler`. |
 | `image` | no | Decode PNG, JPEG and other formats into a `PixelBuffer`. |

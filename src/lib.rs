@@ -41,20 +41,24 @@ pub use error::{Error, Result};
 ///   entry point, on native and the web.
 /// - `#[purple::application(title = "…", …)]` makes a window initializer the
 ///   whole app: one window, opened directly.
+/// - `#[derive(ShaderParams)]` lays a struct out by WGSL's uniform rules,
+///   for effect parameters (see [`shader::ShaderParams`]).
 ///
 /// (The `window` attribute and the `window` module share a name; Rust keeps
 /// macros and modules apart.)
 #[cfg(feature = "macros")]
-pub use purple_macros::{application, main, window};
+pub use purple_macros::{ShaderParams, application, main, window};
 
 pub mod prelude {
 	pub use crate::canvas::*;
 	pub use crate::gpu::{Gpu, GpuOptions, RenderCore};
 	pub use crate::prim::*;
-	pub use crate::shader::{CustomPass, Effect, Filter as EffectFilter};
+	pub use crate::shader::{CustomPass, Effect, Filter as EffectFilter, ShaderParams};
 	pub use crate::shapes::*;
 	pub use crate::text::*;
 	#[cfg(feature = "window")]
 	pub use crate::window::*;
 	pub use crate::{Error, Result};
+	#[cfg(feature = "macros")]
+	pub use purple_macros::ShaderParams;
 }
