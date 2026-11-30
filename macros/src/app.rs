@@ -12,23 +12,6 @@ use syn::{Expr, FnArg, ItemFn, MetaNameValue, Token};
 /// Arguments common to both macros: `gpu = expr`.
 const MAIN_KEYS: &[&str] = &["gpu"];
 
-/// `WindowConfig` builder calls `#[purple::application]` accepts, plus
-/// `config` (the starting config) and `gpu`.
-const APPLICATION_KEYS: &[&str] = &[
-	"title",
-	"size",
-	"min_size",
-	"fullscreen",
-	"decorations",
-	"resizable",
-	"vsync",
-	"redraw",
-	"continuous",
-	"canvas_id",
-	"config",
-	"gpu",
-];
-
 fn error(span: Span, message: impl std::fmt::Display) -> TokenStream {
 	syn::Error::new(span, message).to_compile_error()
 }
@@ -135,8 +118,8 @@ fn check_signature(func: &ItemFn, macro_name: &str, expected: &str) -> Option<To
 }
 
 pub(crate) fn expand_application(attr: TokenStream, item: TokenStream) -> TokenStream {
-	let args = match parse_args(attr, APPLICATION_KEYS, "application") {
-		Ok(args) => args,
+	let config = match application_config(attr) {
+		Ok(config) => config,
 		Err(err) => return err.to_compile_error(),
 	};
 	let func: ItemFn = match syn::parse2(item.clone()) {
@@ -161,8 +144,6 @@ pub(crate) fn expand_application(attr: TokenStream, item: TokenStream) -> TokenS
 		return quote!(#item #err);
 	}
 
-	let config = window_config(&args);
-	let gpu = gpu_options(&args);
 	// The initializer gets the `#[purple::window]` rewrite and stays an
 	// ordinary function, usable elsewhere too.
 	let initializer = crate::window::expand(TokenStream::new(), item);
@@ -170,45 +151,34 @@ pub(crate) fn expand_application(attr: TokenStream, item: TokenStream) -> TokenS
 		#initializer
 
 		fn main() {
-			::purple::__private::run(#gpu, |app: &::purple::window::AppContext| -> ::purple::Result<()> {
-				app.create_window(#config, #name)?;
-				::core::result::Result::Ok(())
-			});
+			::purple::__private::run(
+				::purple::gpu::GpuOptions::default(),
+				|app: &::purple::window::AppContext| -> ::purple::Result<()> {
+					app.create_window(#config, #name)?;
+					::core::result::Result::Ok(())
+				},
+			);
 		}
 	}
 }
 
-/// A `WindowConfig` expression from the `#[purple::application]` arguments.
-fn window_config(args: &[(String, Expr, Span)]) -> TokenStream {
-	let base = match args.iter().find(|(key, ..)| key == "config") {
-		Some((_, value, _)) => quote!(#value),
-		None => quote!(::purple::window::WindowConfig::new()),
-	};
-	let calls = args.iter().filter_map(|(key, value, span)| {
-		let span = *span;
-		Some(match key.as_str() {
-			"title" => quote_spanned!(span=> let config = config.with_title(#value);),
-			"size" => {
-				quote_spanned!(span=> let config = { let (width, height) = #value; config.with_size(width, height) };)
-			}
-			"min_size" => {
-				quote_spanned!(span=> let config = { let (width, height) = #value; config.with_min_size(width, height) };)
-			}
-			"fullscreen" => quote_spanned!(span=> let config = config.with_fullscreen(#value);),
-			"decorations" => quote_spanned!(span=> let config = config.with_decorations(#value);),
-			"resizable" => quote_spanned!(span=> let config = config.with_resizable(#value);),
-			"vsync" => quote_spanned!(span=> let config = config.with_vsync(#value);),
-			"redraw" => quote_spanned!(span=> let config = config.with_redraw(#value);),
-			"continuous" => quote_spanned!(span=> let config = config.with_continuous(#value);),
-			"canvas_id" => quote_spanned!(span=> let config = config.with_canvas_id(#value);),
-			_ => return None, // `config` and `gpu`
-		})
-	});
-	quote!({
-		let config = #base;
-		#(#calls)*
-		config
-	})
+/// The window's config from the attribute, like macroquad's `#[main]`:
+/// nothing (the default config), a function returning a `WindowConfig`
+/// (`#[purple::application(window_conf)]`), or a title string.
+fn application_config(attr: TokenStream) -> syn::Result<TokenStream> {
+	if attr.is_empty() {
+		return Ok(quote!(::purple::window::WindowConfig::new()));
+	}
+	let expected = "#[purple::application] takes a function that returns the window's config, \
+		e.g. `#[purple::application(window_conf)]` with `fn window_conf() -> WindowConfig`, \
+		or a title string";
+	match syn::parse2::<Expr>(attr.clone()) {
+		Ok(Expr::Path(path)) => Ok(quote_spanned!(path.span()=> #path())),
+		Ok(Expr::Lit(lit)) if matches!(lit.lit, syn::Lit::Str(_)) => {
+			Ok(quote_spanned!(lit.span()=> ::purple::window::WindowConfig::new().with_title(#lit)))
+		}
+		_ => Err(syn::Error::new_spanned(attr, expected)),
+	}
 }
 
 #[cfg(test)]
@@ -258,39 +228,36 @@ mod tests {
 	}
 
 	#[test]
-	fn application_builds_the_config_and_main() {
+	fn application_calls_the_config_function_and_opens_one_window() {
 		let out = app_str(
-			r#"title = "Game", size = (800, 600), redraw = Redraw::OnDemand"#,
+			"window_conf",
 			"fn game(w: &mut WindowSetup) { let mut hits = 0; w.on.frame += |ctx| hits += 1; }",
 		);
 		assert!(out.contains("let hits = w . var (0)"), "window rewrite applied: {out}");
-		assert!(out.contains(r#"config . with_title ("Game")"#), "{out}");
-		assert!(
-			out.contains("let (width , height) = (800 , 600) ; config . with_size (width , height)"),
-			"{out}"
-		);
-		assert!(out.contains("config . with_redraw (Redraw :: OnDemand)"), "{out}");
 		assert!(out.contains("fn main ()"), "{out}");
-		assert!(
-			out.contains("app . create_window ({ let config = :: purple :: window :: WindowConfig :: new ()"),
-			"{out}"
-		);
-		assert!(out.contains("} , game) ?"), "{out}");
+		assert!(out.contains("app . create_window (window_conf () , game) ?"), "{out}");
 	}
 
 	#[test]
-	fn application_config_argument_is_the_base() {
-		let out = app_str("config = my_config(), title = \"x\"", "fn game(w: &mut WindowSetup) {}");
+	fn application_config_shorthands() {
+		let out = app_str("", "fn game(w: &mut WindowSetup) {}");
 		assert!(
-			out.contains("let config = my_config () ; let config = config . with_title (\"x\")"),
+			out.contains("create_window (:: purple :: window :: WindowConfig :: new () , game)"),
 			"{out}"
 		);
+		let out = app_str("\"My game\"", "fn game(w: &mut WindowSetup) {}");
+		assert!(
+			out.contains("WindowConfig :: new () . with_title (\"My game\") , game"),
+			"{out}"
+		);
+		let out = app_str("config::window", "fn game(w: &mut WindowSetup) {}");
+		assert!(out.contains("create_window (config :: window () , game)"), "{out}");
 	}
 
 	#[test]
 	fn argument_errors() {
-		assert!(app_str("colour = 1", "fn game(w: &mut WindowSetup) {}").contains("unknown argument"));
-		assert!(app_str("title = \"a\", title = \"b\"", "fn game(w: &mut WindowSetup) {}").contains("given twice"));
+		assert!(app_str("title = \"a\"", "fn game(w: &mut WindowSetup) {}").contains("takes a function"));
+		assert!(app_str("1 + 2", "fn game(w: &mut WindowSetup) {}").contains("takes a function"));
 		assert!(main_str("title = \"a\"", "fn main(app: &AppContext) {}").contains("unknown argument"));
 		assert!(app_str("", "fn main(w: &mut WindowSetup) {}").contains("generates `main` itself"));
 		assert!(main_str("", "fn main() {}").contains("needs a function with one parameter"));

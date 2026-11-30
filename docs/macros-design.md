@@ -130,7 +130,11 @@ fn main(app: &mut AppContext) -> purple::Result<()> {
 ## `#[purple::application]`: one window, directly
 
 ```rust
-#[purple::application(title = "Game", size = (800, 600))]
+fn window_conf() -> WindowConfig {
+    WindowConfig::new().with_title("Game").with_size(800, 600)
+}
+
+#[purple::application(window_conf)]
 fn game(w: &mut WindowSetup) {
     let mut hits = 0;
     w.on.mouse_down += |ctx, _| hits += 1;
@@ -140,9 +144,13 @@ fn game(w: &mut WindowSetup) {
 - `#[purple::main]` + `#[purple::window]`: `game` gets the window rewrite and
   stays an ordinary initializer (reusable elsewhere), and a `fn main()` is
   generated that opens one window with it.
-- Arguments cover every `WindowConfig` option (`title`, `size`, `min_size`,
-  `fullscreen`, `decorations`, `resizable`, `vsync`, `redraw`, `continuous`, `canvas_id`), plus
-  `config = expr` as an escape hatch and `gpu = expr`.
+- The argument says how the window is configured, like macroquad's
+  `#[macroquad::main(window_conf)]`: a **function returning a `WindowConfig`**
+  (any path), a **title string** (`#[purple::application("Game")]`), or **nothing**
+  for the defaults. (An earlier version took `title = …, size = …` arguments; a
+  plain function is ordinary Rust, so the editor helps with it.)
+- GPU options aren't part of `WindowConfig`: apps that need them write the `main`
+  with `#[purple::main(gpu = …)]`.
 - Nothing is lost: more windows via `w.app().create_window(…)`; the app still
   exits when the last window closes. Apps that start from several equal windows
   or shared setup use `#[purple::main]` instead.

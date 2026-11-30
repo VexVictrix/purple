@@ -7,7 +7,15 @@
 
 use purple::prelude::*;
 
-#[purple::application(title = "purple: application (click to add balls)", size = (800, 600))]
+/// The window's config, given to `#[purple::application]` (like macroquad's
+/// `#[macroquad::main(window_conf)]`).
+fn window_conf() -> WindowConfig {
+	WindowConfig::new()
+		.with_title("purple: application (click to add balls)")
+		.with_size(800, 600)
+}
+
+#[purple::application(window_conf)]
 fn balls(w: &mut WindowSetup) {
 	let mut balls: Vec<(Point, Vec2)> = vec![(Point::new(400, 300), Vec2::new(180, 140))];
 	let mut frames = 0u64;

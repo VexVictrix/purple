@@ -83,7 +83,11 @@ function whose listeners share plain `let mut` locals:
 ```rust
 use purple::prelude::*;
 
-#[purple::application(title = "Hello purple", size = (800, 600))]
+fn window_conf() -> WindowConfig {
+    WindowConfig::new().with_title("Hello purple").with_size(800, 600)
+}
+
+#[purple::application(window_conf)]
 fn hello(w: &mut WindowSetup) {
     let mut clicks = 0;
     w.on.mouse_down += |ctx, _button| clicks += 1;
@@ -124,8 +128,9 @@ set it up, and returns its `WindowId`, or the error if it couldn't be opened.
 - **`#[purple::main]`** turns `fn main(app: &AppContext) -> purple::Result<()>` into
   the app's entry point on native and the web: errors are printed (exit code 1) or
   logged to the browser console, and logging is set up. **`#[purple::application]`**
-  does that plus `#[purple::window]` for a single window, with the `WindowConfig`
-  settings as arguments.
+  does that plus `#[purple::window]` for a single window. Its argument is a function
+  returning the `WindowConfig` (`#[purple::application(window_conf)]`, like
+  macroquad), a title string, or nothing for the defaults.
 - **Between windows:** `Shared<T>` for data several windows read and write
   (`score.with(|s| *s += 1)`), and typed messages for notifications:
   `app.window(id).send(Pulse)`, received with `*w.on.message::<Pulse>() += |ctx, pulse| …`.

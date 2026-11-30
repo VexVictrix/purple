@@ -63,7 +63,11 @@ pub fn main(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// A whole app with one window: makes a window initializer the program.
 ///
 /// ```ignore
-/// #[purple::application(title = "Game", size = (800, 600))]
+/// fn window_conf() -> WindowConfig {
+///     WindowConfig::new().with_title("Game").with_size(800, 600)
+/// }
+///
+/// #[purple::application(window_conf)]
 /// fn game(w: &mut WindowSetup) {
 ///     let mut hits = 0;
 ///     w.on.mouse_down += |ctx, _| hits += 1;
@@ -75,10 +79,11 @@ pub fn main(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// function; a `main` is generated that opens one window with it (more can
 /// be opened from it with `w.app().create_window(…)`).
 ///
-/// Arguments: `title`, `size = (w, h)`, `min_size = (w, h)`, `fullscreen`,
-/// `decorations`, `resizable`, `vsync`, `redraw`, `continuous`, `canvas_id`
-/// (the `WindowConfig` settings), `config = expr` (the config to start
-/// from), and `gpu = expr` (the `GpuOptions`).
+/// The argument says how the window is configured, like macroquad's
+/// `#[macroquad::main]`: a function returning a `WindowConfig`
+/// (`#[purple::application(window_conf)]`), a title string
+/// (`#[purple::application("Game")]`), or nothing for the defaults. For
+/// GPU options, write the `main` yourself with [`macro@main`].
 #[proc_macro_attribute]
 pub fn application(attr: TokenStream, item: TokenStream) -> TokenStream {
 	app::expand_application(attr.into(), item.into()).into()
