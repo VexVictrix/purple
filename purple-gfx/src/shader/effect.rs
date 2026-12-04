@@ -1,6 +1,8 @@
-use std::sync::{Arc, Mutex};
+use std::fmt;
+use std::sync::Arc;
 
 use wgpu::naga;
+use wgpu::util::DeviceExt;
 
 use crate::gpu::Texture;
 use crate::gpu::{CANVAS_FORMAT, Gpu};
@@ -73,6 +75,50 @@ pub enum Filter {
 	Nearest,
 }
 
+/// How far from a pixel an effect reads its source, so purple knows how much
+/// around a scene group to render for it, and how far a change spreads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reach {
+	/// At most this many pixels away (0: only the pixel itself, like a
+	/// color filter; a blur's radius for a blur).
+	Local(u32),
+	/// Anywhere: the effect sees its whole layer (as far as it is rendered),
+	/// and any change in it redraws everything.
+	Global,
+}
+
+impl Default for Reach {
+	fn default() -> Self {
+		Self::Local(0)
+	}
+}
+
+impl Reach {
+	/// The margin in pixels; infinite for [`Reach::Global`].
+	pub fn margin(self) -> f64 {
+		match self {
+			Self::Local(margin) => margin as f64,
+			Self::Global => f64::INFINITY,
+		}
+	}
+}
+
+/// What [`Effect::encode`] tells the shader about where it runs.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct EffectPlace {
+	pub(crate) layer_origin: [f32; 2],
+	pub(crate) scale: f32,
+}
+
+impl Default for EffectPlace {
+	fn default() -> Self {
+		Self {
+			layer_origin: [0.0; 2],
+			scale: 1.0,
+		}
+	}
+}
+
 /// A full-screen fragment shader that reads one texture and writes a canvas:
 /// post-processing, filters, transitions, procedural fills.
 ///
@@ -87,13 +133,28 @@ pub enum Filter {
 /// ```
 ///
 /// and optionally your own parameters, `@group(1) @binding(0) var<uniform> params: MyParams;`,
-/// filled from the bytes passed to [`Canvas::apply_effect`](crate::canvas::Canvas::apply_effect).
+/// filled from the bytes passed to [`Canvas::apply_effect`](crate::canvas::Canvas::apply_effect)
+/// or given with [`Group::with_effect`](crate::scene::Group::with_effect).
 /// See [`EFFECT_API`] for the helpers available.
+///
+/// On a scene group, an effect runs on the group's pixels before they are
+/// blended into what's below; say how far it reads with
+/// [`with_reach`](Self::with_reach).
 ///
 /// Cheap to clone.
 #[derive(Clone)]
 pub struct Effect {
 	inner: Arc<EffectInner>,
+	reach: Reach,
+}
+
+impl fmt::Debug for Effect {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		f.debug_struct("Effect")
+			.field("id", &self.id())
+			.field("reach", &self.reach)
+			.finish()
+	}
 }
 
 struct EffectInner {
@@ -102,12 +163,6 @@ struct EffectInner {
 	source_layout: wgpu::BindGroupLayout,
 	params_layout: wgpu::BindGroupLayout,
 	sampler: wgpu::Sampler,
-	buffers: Mutex<Option<Buffers>>,
-}
-
-struct Buffers {
-	builtin: wgpu::Buffer,
-	params: wgpu::Buffer,
 }
 
 impl Effect {
@@ -219,56 +274,67 @@ impl Effect {
 				source_layout,
 				params_layout,
 				sampler,
-				buffers: Mutex::new(None),
 			}),
+			reach: Reach::default(),
 		})
+	}
+
+	/// The same effect, reading as far as `reach` (see [`Reach`]).
+	pub fn with_reach(mut self, reach: Reach) -> Self {
+		self.reach = reach;
+		self
+	}
+
+	pub fn reach(&self) -> Reach {
+		self.reach
+	}
+
+	/// Tells effects apart (clones are the same effect).
+	pub(crate) fn id(&self) -> usize {
+		Arc::as_ptr(&self.inner) as usize
 	}
 
 	/// Record the effect: read `source`, overwrite every pixel of `target`.
 	/// Both may be allocated larger than their size; only their top-left
 	/// [`Texture::size`] is read or written.
-	pub(crate) fn encode(&self, encoder: &mut wgpu::CommandEncoder, source: &Texture, target: &Texture, params: &[u8]) {
+	pub(crate) fn encode(
+		&self,
+		encoder: &mut wgpu::CommandEncoder,
+		source: &Texture,
+		target: &Texture,
+		params: &[u8],
+		place: EffectPlace,
+	) {
 		let inner = &*self.inner;
 		let device = inner.gpu.device();
-		let queue = inner.gpu.queue();
 
-		let params_size = (params.len().max(16).div_ceil(16) * 16) as u64;
-		let mut buffers = inner.buffers.lock().unwrap_or_else(|e| e.into_inner());
-		if buffers.as_ref().is_none_or(|b| b.params.size() < params_size) {
-			let uniform = |label, size| {
-				device.create_buffer(&wgpu::BufferDescriptor {
-					label: Some(label),
-					size,
-					usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-					mapped_at_creation: false,
-				})
-			};
-			*buffers = Some(Buffers {
-				builtin: uniform("purple effect builtins", 16),
-				params: uniform("purple effect params", params_size),
-			});
-		}
-		let buffers = buffers.as_ref().unwrap();
-
-		// Queue writes land before the next submit, which the caller does
-		// right after encoding, so reusing these buffers is safe.
-		let mut builtin = [0u8; 16];
+		// Fresh buffers each time: one effect may run several times before
+		// a submit (on several groups), each with its own values.
 		let (source_size, target_size) = (source.size(), target.size());
-		for (i, v) in [
-			target_size.width,
-			target_size.height,
-			source_size.width,
-			source_size.height,
+		let builtin: Vec<u8> = [
+			target_size.width as f32,
+			target_size.height as f32,
+			source_size.width as f32,
+			source_size.height as f32,
+			place.layer_origin[0],
+			place.layer_origin[1],
+			place.scale,
+			0.0,
 		]
-		.into_iter()
-		.enumerate()
-		{
-			builtin[i * 4..i * 4 + 4].copy_from_slice(&(v as f32).to_le_bytes());
-		}
-		queue.write_buffer(&buffers.builtin, 0, &builtin);
+		.iter()
+		.flat_map(|v| v.to_le_bytes())
+		.collect();
 		let mut padded = params.to_vec();
-		padded.resize(params_size as usize, 0);
-		queue.write_buffer(&buffers.params, 0, &padded);
+		padded.resize(params.len().max(16).div_ceil(16) * 16, 0);
+		let uniform = |label, contents: &[u8]| {
+			device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+				label: Some(label),
+				contents,
+				usage: wgpu::BufferUsages::UNIFORM,
+			})
+		};
+		let builtin = uniform("purple effect builtins", &builtin);
+		let params = uniform("purple effect params", &padded);
 
 		let source_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
 			label: Some("purple effect source"),
@@ -284,7 +350,7 @@ impl Effect {
 				},
 				wgpu::BindGroupEntry {
 					binding: 2,
-					resource: buffers.builtin.as_entire_binding(),
+					resource: builtin.as_entire_binding(),
 				},
 			],
 		});
@@ -293,7 +359,7 @@ impl Effect {
 			layout: &inner.params_layout,
 			entries: &[wgpu::BindGroupEntry {
 				binding: 0,
-				resource: buffers.params.as_entire_binding(),
+				resource: params.as_entire_binding(),
 			}],
 		});
 

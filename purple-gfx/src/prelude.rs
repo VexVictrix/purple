@@ -5,7 +5,7 @@ pub use crate::color::*;
 pub use crate::gpu::{Gpu, GpuOptions, RenderCore, Texture};
 pub use crate::math::*;
 pub use crate::scene::*;
-pub use crate::shader::{CustomPass, Effect, Filter as EffectFilter, ShaderParams};
+pub use crate::shader::{CustomPass, Effect, Filter as EffectFilter, Reach, ShaderParams};
 pub use crate::text::*;
 pub use crate::{Error, Result};
 #[cfg(feature = "macros")]

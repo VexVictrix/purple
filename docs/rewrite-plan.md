@@ -1,6 +1,6 @@
 # purple rewrite: notes and plan
 
-Status as of 2026-12-03: planning done and approved. Steps 1–4 are done; next is step 5 (layer effects) (see "Current state of the tree" at the end).
+Status as of 2026-12-03: planning done and approved. Steps 1–5 are done; next is step 6 (tiling, the `Global` fallback, layer caching) (see "Current state of the tree" at the end).
 
 ## Why the rewrite
 
@@ -165,7 +165,7 @@ w.on.frame += |s, ctx| {
 2. ✅ Scene arena, node enum, retained API; flattening renderer via vello_gpu; Canvas renders Scenes; windows render `ctx.scene`.
 3. ✅ Immediate layers on the same arena: builder that replaces a group's children, call-site + key identity, `cached` fn-pointer memos with per-rebuild eviction, text/path caches.
 4. ✅ Damage: one dirty → region pass for both kinds, keyed/cached hash diffing against the previous build, partial redraw.
-5. Layer effects, texture pool, `Reach`.
+5. ✅ Layer effects, texture pool, `Reach`.
 6. Tiling, the `Global` fallback, layer caching.
 7. Typed window state, macros, examples and docs (one game example using immediate layers, one UI example using retained + damage + `OnDemand`).
 
@@ -183,7 +183,18 @@ w.on.frame += |s, ctx| {
 
 ## Current state of the tree
 
-Step 4 is done (not committed yet). Tests, clippy (native, `--no-default-features`, wasm), docs, `smoke` (all PASS), the resize check (600 frames, 0 mismatched), `application`, `windows` and `effects` pass. What it did:
+Step 5 is done (not committed yet). Tests, clippy (native, `--no-default-features`, wasm), docs, `smoke` (all PASS), the resize check (600 frames, 0 mismatched), `application`, `windows` and `effects` pass. What it did:
+- `Group::with_effect(&effect, &params)` / `group.effects: Vec<LayerEffect>` (`LayerEffect::new`, `set_params`). Effects on a group run in order; the group hash includes effect ids and params, so immediate layers see param changes as damage
+- `Effect::with_reach(Reach::Local(px) | Reach::Global)`, default `Local(0)`. A group's margin is the sum of its effects' reaches (infinite if any is global)
+- `render/layers.rs`: before the main encoding, `render_layers` walks the tree and renders each visible effect group, innermost first, into a pool texture. Its area is the content's device bounds (inner effect groups' margins included) + margin, intersected with (redrawn area + margin), rounded out and clamped to the max texture size and vello's u16. A `Global` group covers everything visible (the canvas, or its parent layer's area). Content is drawn with vello (cleared transparent), effects ping-pong between two pool textures, and each render is submitted before the next (vello needs that). The main encoding then draws the result as an image at the area's corner, inside a vello layer for the group's clip, opacity and blend
+- New effect built-ins: `layer_origin()` (the layer texture's top-left on the canvas, so effects can work in canvas pixels) and `scale()` (sqrt of |det| of the group's device transform). `Effect::encode` now makes fresh uniform buffers per call, since one effect can run several times in a submission
+- `gpu/pool.rs`: `TexturePool` per canvas. Sizes are rounded up to 128 so near sizes share textures; a texture unused for 120 renders is dropped
+- Damage: changes inside effect groups spread by the margins above them (and nested inside the changed subtree), in device pixels, for both the retained log/walk and immediate-layer records (`open_margin` while building, stored with `cached` entries). Anything under a `Global` effect makes the damage `None` (full redraw). A layer error doesn't stop the render; it's returned afterwards
+- Tests (`tests/layer_effects.rs`): an effect touches only its group; nested effects run innermost first; chained effects; `Reach` sizes the layer (`Local(0)`, `Local(5)`, `Global`); `layer_origin`/`scale`; clip and opacity apply to the result; retained and immediate damage spread by reach, global → `None`; partial redraws with nested effect groups match full redraws pixel for pixel
+- The `effects` example's greyscale is now a group effect on the circles (the ripple stays a canvas effect)
+- Not done (step 6): tiling canvases past the max texture size, reduced-resolution `Global` layers that don't fit, caching layer textures between renders (each render re-renders every effect layer that reaches the redrawn area)
+
+Step 4 is done (committed as `2125984`). Tests, clippy (native, `--no-default-features`, wasm), docs, `smoke` (all PASS), the resize check (600 frames, 0 mismatched), `application`, `windows` and `effects` pass. What it did:
 - `scene/damage.rs`: `Region` (device-space rects rounded out to whole pixels; overlapping ones merge, past 16 they collapse into the bounding box): `full`, `add`, `union`, `clip`, `rects`, `bounds`, `intersects`, `area`, `covers`
 - **Retained damage = a log of old bounds plus the version stamps.** Before a change (`get_mut`/`IndexMut`, `remove`, `clear`, `move_to`) the scene logs the node's current scene-space bounds with the change's version. `scene.damage_since(version, view) -> Option<Region>` unions the logged rects newer than `version` with the *current* bounds of every node stamped `changed` after it (a walk that skips unchanged subtrees, so the cost follows the change). This keeps the step 2 property that rendering takes `&Scene` and several canvases can each ask for damage since their own last render. `move_to` now stamps the moved node itself
 - Bounds: `Node::leaf_bounds` (shape bbox padded by half the stroke width × miter limit; text box padded by a quarter of its height; image rect), groups union their children, intersected with their clip; hidden groups have none. One pixel of slack is added in device space
@@ -192,7 +203,7 @@ Step 4 is done (not committed yet). Tests, clippy (native, `--no-default-feature
 - `Canvas::render(&scene) -> Region`, `render_full`, `pending_damage(&scene)`. The canvas remembers its last render (a `Weak` of the scene's token, the version, the view and its draw count). Same scene and view and nothing else drew → `damage_since`, clipped; otherwise full. Empty damage → nothing is sent to the GPU. A partial render clears just the damaged rects (`ClearSettings::Rects`), clips the encoding to them (`push_clip_path`) and skips leaves outside them. No background (draw-over mode) is always full
 - Windows turn damage tracking on unless `Redraw::Continuous`, and follow `set_redraw`. The surface still gets the whole backbuffer every frame
 - Tests: `Region` merging; damage of changes, adds/removes, group changes through the view, unchanged keyed/cached groups (none), a moved keyed group (only it), vanished groups, an undrawn layer (none), a moved layer (old ∪ new), unknown damage (tracking off, trimmed log); on the GPU, partial redraw equals a full redraw pixel for pixel, pixels outside the damage are kept (shown with texture pixels the scene can't see, then `invalidate`), and every reason for a full redraw
-- Not done: groups aren't culled as a whole in partial renders (only leaves, since group bounds would need a walk); effect margins come with step 5
+- Not done: groups aren't culled as a whole in partial renders (only leaves, since group bounds would need a walk); effect margins came with step 5
 
 
 Step 1 is committed (`73dafbf`, version 0.1.2).

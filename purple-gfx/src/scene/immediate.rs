@@ -65,6 +65,7 @@ struct CacheEntry {
 	/// What the group draws, in its own coordinates (see [`Unit`]).
 	output: u64,
 	bounds: Option<Rect>,
+	margin: f64,
 }
 
 /// What a group drew in a build, in layer coordinates.
@@ -73,6 +74,8 @@ struct Record {
 	/// Hash of what it drew and where.
 	hash: u64,
 	bounds: Option<Rect>,
+	/// How far effects inside the layer spread it, in device pixels.
+	margin: f64,
 }
 
 /// The record id of the content not inside any `keyed`/`cached` group.
@@ -84,6 +87,8 @@ struct Unit {
 	id: u64,
 	hasher: DefaultHasher,
 	bounds: Option<Rect>,
+	/// How far effect groups spread what it draws, in device pixels.
+	margin: f64,
 	/// From the unit's coordinates to where drawing goes now.
 	rel: kurbo::Affine,
 	/// From the unit's coordinates to the layer's.
@@ -96,6 +101,7 @@ impl Unit {
 			id,
 			hasher: DefaultHasher::new(),
 			bounds: None,
+			margin: 0.0,
 			rel: kurbo::Affine::IDENTITY,
 			start,
 		}
@@ -165,6 +171,7 @@ impl Scene {
 			units: vec![Unit::new(LOOSE, kurbo::Affine::IDENTITY)],
 			in_cached: 0,
 			records: HashMap::new(),
+			open_margin: 0.0,
 		}
 	}
 }
@@ -213,6 +220,9 @@ pub struct Builder<'s> {
 	in_cached: u32,
 	/// This build's records.
 	records: HashMap<u64, Record>,
+	/// How far the effect groups open around where drawing goes now spread
+	/// it, in device pixels.
+	open_margin: f64,
 }
 
 impl<'s> Builder<'s> {
@@ -286,10 +296,13 @@ impl<'s> Builder<'s> {
 	/// Draw into a child group with `group`'s transform, opacity, clip and blend.
 	pub fn group(&mut self, group: Group, f: impl FnOnce(&mut Self)) {
 		let transform = group.transform.0;
+		let margin = group.effect_margin();
 		let node = Node::Group(group);
 		self.measure(&node);
 		let (index, _) = self.scene.push_child(self.parent, node);
+		self.open_margin += margin;
 		self.within(index, self.scope, transform, f);
+		self.open_margin -= margin;
 	}
 
 	/// Draw through `transform`. Short for a [`group`](Self::group) with
@@ -322,7 +335,7 @@ impl<'s> Builder<'s> {
 		self.within(index, id, kurbo::Affine::IDENTITY, f);
 		let unit = self.units.pop().expect("pushed above");
 		let (output, bounds) = (unit.hasher.finish(), unit.bounds);
-		self.record(unit.id, output, bounds, unit.start);
+		self.record(unit.id, output, bounds, unit.margin, unit.start);
 	}
 
 	/// Draw `f(builder, deps)` as a group that is reused, not rebuilt,
@@ -350,24 +363,28 @@ impl<'s> Builder<'s> {
 			&& self.scene.arena.get(entry.index, entry.generation).is_some()
 		{
 			entry.used = builds;
-			let (index, output, bounds) = (entry.index, entry.output, entry.bounds);
+			let (index, output, bounds, margin) = (entry.index, entry.output, entry.bounds, entry.margin);
 			self.reuse(index);
-			self.place_cached(id, output, bounds);
+			// Effects around the call spread it too.
+			self.place_cached(id, output, bounds, margin + self.open_margin);
 			return;
 		}
 
 		let (index, generation) = self.scene.push_child(self.parent, Node::Group(Group::new()));
-		let (output, bounds) = if self.track {
+		// Measured on its own: margins from effects inside it only.
+		let open_margin = std::mem::take(&mut self.open_margin);
+		let (output, bounds, margin) = if self.track {
 			self.units.push(Unit::new(id, self.transform));
 			self.in_cached += 1;
 			self.within(index, id, kurbo::Affine::IDENTITY, |g| f(g, deps));
 			self.in_cached -= 1;
 			let unit = self.units.pop().expect("pushed above");
-			(unit.hasher.finish(), unit.bounds)
+			(unit.hasher.finish(), unit.bounds, unit.margin)
 		} else {
 			self.within(index, id, kurbo::Affine::IDENTITY, |g| f(g, deps));
-			(0, None)
+			(0, None, 0.0)
 		};
+		self.open_margin = open_margin;
 		self.state.cache.insert(
 			id,
 			CacheEntry {
@@ -377,9 +394,10 @@ impl<'s> Builder<'s> {
 				used: builds,
 				output,
 				bounds,
+				margin,
 			},
 		);
-		self.place_cached(id, output, bounds);
+		self.place_cached(id, output, bounds, margin + self.open_margin);
 	}
 
 	/// The fonts [`text`](Self::text) uses, if the scene has any.
@@ -411,11 +429,14 @@ impl<'s> Builder<'s> {
 		node.hash_into(&mut unit.hasher);
 		let bounds = node.leaf_bounds(unit.rel);
 		unit.grow(bounds);
+		if bounds.is_some() {
+			unit.margin = unit.margin.max(self.open_margin);
+		}
 	}
 
 	/// A cached group drew `output` within `bounds` (its own coordinates):
 	/// record it, or add it to the enclosing cached group.
-	fn place_cached(&mut self, id: u64, output: u64, bounds: Option<Rect>) {
+	fn place_cached(&mut self, id: u64, output: u64, bounds: Option<Rect>, margin: f64) {
 		if !self.track {
 			return;
 		}
@@ -425,19 +446,21 @@ impl<'s> Builder<'s> {
 			hash_affine(unit.rel, &mut unit.hasher);
 			let bounds = bounds.map(|b| unit.rel.transform_rect_bbox(b));
 			unit.grow(bounds);
+			unit.margin = unit.margin.max(margin);
 		} else {
-			self.record(id, output, bounds, self.transform);
+			self.record(id, output, bounds, margin, self.transform);
 		}
 	}
 
 	/// Keep what group `id` drew, placed by `start` in the layer.
-	fn record(&mut self, id: u64, output: u64, bounds: Option<Rect>, start: kurbo::Affine) {
+	fn record(&mut self, id: u64, output: u64, bounds: Option<Rect>, margin: f64, start: kurbo::Affine) {
 		let mut hasher = DefaultHasher::new();
 		output.hash(&mut hasher);
 		hash_affine(start, &mut hasher);
 		let record = Record {
 			hash: hasher.finish(),
 			bounds: bounds.map(|b| start.transform_rect_bbox(b)),
+			margin,
 		};
 		self.records.insert(id, record);
 	}
@@ -447,26 +470,28 @@ impl<'s> Builder<'s> {
 	fn log_damage(&mut self) {
 		let loose = self.units.pop().expect("the loose unit is always there");
 		let (output, bounds) = (loose.hasher.finish(), loose.bounds);
-		self.record(LOOSE, output, bounds, kurbo::Affine::IDENTITY);
+		self.record(LOOSE, output, bounds, loose.margin, kurbo::Affine::IDENTITY);
 		let old = std::mem::replace(&mut self.state.records, std::mem::take(&mut self.records));
 		let new = &self.state.records;
 		let mut damage = Vec::new();
+		let rect = |r: &Record| r.bounds.map(|b| (b, r.margin));
 		for (id, record) in new {
 			match old.get(id) {
 				Some(previous) if previous == record => {}
-				Some(previous) => damage.extend([previous.bounds, record.bounds].into_iter().flatten()),
-				None => damage.extend(record.bounds),
+				Some(previous) => damage.extend([rect(previous), rect(record)].into_iter().flatten()),
+				None => damage.extend(rect(record)),
 			}
 		}
 		for (id, previous) in &old {
 			if !new.contains_key(id) {
-				damage.extend(previous.bounds);
+				damage.extend(rect(previous));
 			}
 		}
 		// Layer coordinates to scene; nothing shows under a hidden group.
 		if let Some(transform) = self.scene.content_transform(self.layer) {
-			for rect in damage {
-				self.scene.log_rect(transform.transform_rect_bbox(rect));
+			let around = self.scene.margin_above(self.layer) + self.scene.subtree_margin_own(self.layer);
+			for (bounds, margin) in damage {
+				self.scene.log_rect(transform.transform_rect_bbox(bounds), margin + around);
 			}
 		}
 	}

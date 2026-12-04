@@ -2,7 +2,9 @@
 //!
 //! - The ripple effect is written in WESL (examples/shaders/ripple.wesl),
 //!   importing purple's effect API and a helper module.
-//! - The greyscale effect is plain WGSL, written inline.
+//!   It runs on the whole canvas, after rendering.
+//! - The greyscale effect is plain WGSL, written inline. It runs on a scene
+//!   group (the row of circles) as part of rendering.
 //!
 //! Click to move the ripple, G toggles greyscale, Space toggles the ripple.
 //!
@@ -70,32 +72,39 @@ fn main(app: &AppContext) -> purple_app::Result<()> {
 				// An immediate layer: redrawn every frame, since it follows the size.
 				let mut g = ctx.scene.draw(layer);
 				let id = Affine::IDENTITY;
-				for i in 0..12 {
-					let x = size.width * (i as f64 + 0.5) / 12.0;
-					let hue = i as u8 * 20;
-					g.fill(
-						&circle(x, size.height * 0.62, 28.0),
-						Color::rgb(255 - hue, 90 + hue / 2, 160 + hue / 3),
-					);
+				// A group effect: everything drawn in the group goes through it.
+				let mut circles = Group::new();
+				if ctx.vars[use_grey] {
+					circles = circles.with_effect(&greyscale, &());
 				}
+				g.group(circles, |g| {
+					for i in 0..12 {
+						let x = size.width * (i as f64 + 0.5) / 12.0;
+						let hue = i as u8 * 20;
+						g.fill(
+							&circle(x, size.height * 0.62, 28.0),
+							Color::rgb(255 - hue, 90 + hue / 2, 160 + hue / 3),
+						);
+					}
+				});
 				g.fill(
 					&rounded_rect(40.0, 40.0, size.width - 80.0, 120.0, 20.0),
 					Color::rgb(90, 50, 160),
 				);
 				g.text(
-					"Effects run after drawing",
+					"Effects on canvases and groups",
 					&TextStyle::new(36.0, Color::WHITE).bold(),
 					id.translate(70, 62),
 				);
 				g.text(
-					"click to move the ripple · G greyscale · Space ripple",
+					"click to move the ripple · G greyscale circles · Space ripple",
 					&TextStyle::new(18.0, Color::rgb(220, 205, 245)),
 					id.translate(72, 112),
 				);
 				drop(g);
 
-				// Render now, so the effects can run on the pixels. The window
-				// then shows the canvas as the effects left it.
+				// Render now, so the ripple can run on the pixels. The window
+				// then shows the canvas as the effect left it.
 				ctx.canvas.set_background(Color::rgb(30, 20, 50));
 				ctx.canvas.render(ctx.scene).unwrap();
 				if ctx.vars[use_ripple] {
@@ -105,9 +114,6 @@ fn main(app: &AppContext) -> purple_app::Result<()> {
 						center: ctx.vars[center],
 					};
 					ctx.canvas.apply_effect(&ripple, &params).unwrap();
-				}
-				if ctx.vars[use_grey] {
-					ctx.canvas.apply_effect(&greyscale, &[]).unwrap();
 				}
 			};
 		},

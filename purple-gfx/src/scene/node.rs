@@ -9,6 +9,7 @@ use vello_gpu::peniko::BlendMode;
 use crate::color::{ImageOptions, Paint};
 use crate::gpu::Texture;
 use crate::math::Affine;
+use crate::shader::{Effect, EffectParams};
 use crate::text::{Fonts, TextLayout, TextStyle};
 
 /// Curve flattening tolerance for turning shapes into paths, in scene units.
@@ -26,9 +27,15 @@ pub enum Node {
 /// A node with children. Its transform, opacity, clip and blend mode apply
 /// to all of them, and an invisible group hides them all.
 ///
-/// A group with full opacity, no clip and a normal blend costs nothing:
-/// its children are drawn straight into its parent. Otherwise its children
-/// are drawn together as one layer, then blended into the parent.
+/// A group with full opacity, no clip, a normal blend and no effects costs
+/// nothing: its children are drawn straight into its parent. Otherwise its
+/// children are drawn together as one layer, then blended into the parent.
+///
+/// [`effects`](Self::effects) run on that layer in order, after its children
+/// are drawn and before opacity, clip and blend: the group is rendered
+/// into a texture of its own (as much of it as can be seen, plus each
+/// effect's [reach](crate::shader::Reach)), the effects process it, and
+/// the result is drawn in its place.
 #[derive(Clone, Debug)]
 pub struct Group {
 	/// Maps the children's coordinates to the parent's.
@@ -42,6 +49,30 @@ pub struct Group {
 	pub blend: BlendMode,
 	/// `false` hides the group and everything in it.
 	pub visible: bool,
+	/// Run on the group's pixels, in order (see the type docs).
+	pub effects: Vec<LayerEffect>,
+}
+
+/// An [`Effect`] on a [`Group`], with its parameters.
+#[derive(Clone, Debug)]
+pub struct LayerEffect {
+	pub effect: Effect,
+	/// The effect's uniform (see [`Canvas::apply_effect`](crate::canvas::Canvas::apply_effect)).
+	pub params: Vec<u8>,
+}
+
+impl LayerEffect {
+	pub fn new<P: EffectParams + ?Sized>(effect: &Effect, params: &P) -> Self {
+		Self {
+			effect: effect.clone(),
+			params: params.effect_bytes().into_owned(),
+		}
+	}
+
+	/// Replace the parameters.
+	pub fn set_params<P: EffectParams + ?Sized>(&mut self, params: &P) {
+		self.params = params.effect_bytes().into_owned();
+	}
 }
 
 impl Default for Group {
@@ -52,6 +83,7 @@ impl Default for Group {
 			clip: None,
 			blend: BlendMode::default(),
 			visible: true,
+			effects: Vec::new(),
 		}
 	}
 }
@@ -86,9 +118,21 @@ impl Group {
 		self
 	}
 
+	/// Add an effect to run on the group's pixels, after those already there.
+	pub fn with_effect<P: EffectParams + ?Sized>(mut self, effect: &Effect, params: &P) -> Self {
+		self.effects.push(LayerEffect::new(effect, params));
+		self
+	}
+
 	/// Whether the children must be drawn as a layer of their own.
 	pub(crate) fn needs_layer(&self) -> bool {
 		self.opacity < 1.0 || self.clip.is_some() || self.blend != BlendMode::default()
+	}
+
+	/// How far, in pixels, the effects can spread what's drawn: the sum of
+	/// their reaches. Infinite if any is global.
+	pub(crate) fn effect_margin(&self) -> f64 {
+		self.effects.iter().map(|e| e.effect.reach().margin()).sum()
 	}
 }
 
@@ -273,6 +317,10 @@ impl Node {
 				hash_debug(&group.blend, state);
 				if let Some(clip) = &group.clip {
 					hash_path(clip, state);
+				}
+				for effect in &group.effects {
+					effect.effect.id().hash(state);
+					effect.params.hash(state);
 				}
 			}
 			Node::Path(path) => {

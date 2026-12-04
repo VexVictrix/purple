@@ -73,7 +73,7 @@ mod shape;
 pub use damage::Region;
 pub use handle::NodeId;
 pub use immediate::{Builder, Layer};
-pub use node::{Geometry, Group, Image, Kind, Node, Path, PathStyle, Text};
+pub use node::{Geometry, Group, Image, Kind, LayerEffect, Node, Path, PathStyle, Text};
 pub use shape::*;
 pub use vello_gpu::peniko::{BlendMode, Compose, Mix};
 
@@ -104,9 +104,10 @@ pub struct Scene {
 	tracking: bool,
 	/// Scene-space bounds of what changes covered *before* they happened
 	/// (removed nodes, old positions, immediate layers' changed groups),
-	/// with the version of the change. New bounds come from the version
-	/// stamps when damage is asked for.
-	damage_log: VecDeque<(u64, Rect)>,
+	/// with the version of the change and how far effects spread it (device
+	/// pixels). New bounds come from the version stamps when damage is
+	/// asked for.
+	damage_log: VecDeque<(u64, Rect, f64)>,
 	/// Damage since a version before this one is unknown (the log was
 	/// trimmed, or tracking was off).
 	damage_floor: u64,
@@ -368,7 +369,7 @@ impl Scene {
 	/// see: new pixels in a texture an [`Image`] shows, say.
 	pub fn invalidate(&mut self, rect: Rect) {
 		self.version += 1;
-		self.log_rect(rect);
+		self.log_rect(rect, 0.0);
 		self.arena.entry_mut(ROOT).subtree = self.version;
 	}
 
@@ -382,18 +383,23 @@ impl Scene {
 		}
 		let mut rects = Vec::new();
 		// Old bounds, logged when the changes happened.
-		for &(v, rect) in self.damage_log.iter().rev() {
+		for &(v, rect, margin) in self.damage_log.iter().rev() {
 			if v <= version {
 				break;
 			}
-			rects.push(rect);
+			rects.push((rect, margin));
 		}
 		// New bounds, from the version stamps.
-		self.collect_new_bounds(ROOT, kurbo::Affine::IDENTITY, version, &mut rects);
+		self.collect_new_bounds(ROOT, kurbo::Affine::IDENTITY, 0.0, version, &mut rects);
 		let mut region = Region::new();
-		for rect in rects {
-			// A pixel of slack for antialiasing.
-			region.add(view.0.transform_rect_bbox(rect).inflate(1.0, 1.0));
+		for (rect, margin) in rects {
+			if !margin.is_finite() {
+				// Under a global effect: everything.
+				return None;
+			}
+			// A pixel of slack for antialiasing, plus the effects' reach.
+			let pad = 1.0 + margin;
+			region.add(view.0.transform_rect_bbox(rect).inflate(pad, pad));
 		}
 		Some(region)
 	}
@@ -463,33 +469,83 @@ impl Scene {
 			return;
 		}
 		if let Some(rect) = self.parent_transform(index).and_then(|t| self.subtree_bounds(index, t)) {
-			self.log_rect(rect);
+			let margin = self.margin_above(index) + self.subtree_margin(index);
+			self.log_rect(rect, margin);
 		}
 	}
 
-	/// Log `rect` (scene space) as damage at the current version.
-	pub(crate) fn log_rect(&mut self, rect: Rect) {
+	/// How far the effects of `index`'s ancestors spread what it draws,
+	/// in device pixels.
+	pub(crate) fn margin_above(&self, index: u32) -> f64 {
+		let mut margin = 0.0;
+		let mut at = self.arena.entry(index).parent;
+		while let Some(i) = at {
+			let entry = self.arena.entry(i);
+			if let Node::Group(group) = &entry.node {
+				margin += group.effect_margin();
+			}
+			at = entry.parent;
+		}
+		margin
+	}
+
+	/// How far effects in `index`'s subtree (its own included) spread what
+	/// the subtree draws: the widest chain of nested effect groups.
+	pub(crate) fn subtree_margin(&self, index: u32) -> f64 {
+		let entry = self.arena.entry(index);
+		let Node::Group(group) = &entry.node else {
+			return 0.0;
+		};
+		let inner = entry
+			.children
+			.iter()
+			.map(|&c| self.subtree_margin(c))
+			.fold(0.0, f64::max);
+		group.effect_margin() + inner
+	}
+
+	/// The effect margin of group `index` itself (not its subtree).
+	pub(crate) fn subtree_margin_own(&self, index: u32) -> f64 {
+		match &self.arena.entry(index).node {
+			Node::Group(group) => group.effect_margin(),
+			_ => 0.0,
+		}
+	}
+
+	/// Log `rect` (scene space), spread `margin` device pixels by effects,
+	/// as damage at the current version.
+	pub(crate) fn log_rect(&mut self, rect: Rect, margin: f64) {
 		if !self.tracking {
 			return;
 		}
 		if self.damage_log.len() >= DAMAGE_LOG_MAX {
-			let (version, _) = self.damage_log[DAMAGE_LOG_MAX / 2 - 1];
+			let (version, ..) = self.damage_log[DAMAGE_LOG_MAX / 2 - 1];
 			self.damage_floor = self.damage_floor.max(version);
 			self.damage_log.drain(..DAMAGE_LOG_MAX / 2);
 		}
-		self.damage_log.push_back((self.version, rect));
+		self.damage_log.push_back((self.version, rect, margin));
 	}
 
 	/// Push the current bounds of everything that changed after `version`.
 	/// Immediate layers' contents are skipped: their builds log their own
 	/// damage.
-	fn collect_new_bounds(&self, index: u32, parent: kurbo::Affine, version: u64, out: &mut Vec<Rect>) {
+	/// `margin` is how far the effects of the groups above spread it.
+	fn collect_new_bounds(
+		&self,
+		index: u32,
+		parent: kurbo::Affine,
+		margin: f64,
+		version: u64,
+		out: &mut Vec<(Rect, f64)>,
+	) {
 		let entry = self.arena.entry(index);
 		if entry.subtree <= version {
 			return;
 		}
 		if entry.changed > version {
-			out.extend(self.subtree_bounds(index, parent));
+			if let Some(bounds) = self.subtree_bounds(index, parent) {
+				out.push((bounds, margin + self.subtree_margin(index)));
+			}
 			return;
 		}
 		if self.layers.contains_key(&index) {
@@ -500,15 +556,11 @@ impl Scene {
 				return;
 			}
 			let transform = parent * group.transform.0;
+			let margin = margin + group.effect_margin();
 			for &child in &entry.children {
-				self.collect_new_bounds(child, transform, version, out);
+				self.collect_new_bounds(child, transform, margin, version, out);
 			}
 		}
-	}
-
-	/// For the renderer: the root's entry.
-	pub(crate) fn root_entry(&self) -> &Entry {
-		self.arena.entry(ROOT)
 	}
 
 	/// For the renderer: a live entry by index.

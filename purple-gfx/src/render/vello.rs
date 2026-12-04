@@ -5,11 +5,14 @@ use vello_gpu::kurbo::{self, Affine};
 use vello_gpu::peniko::{self, BlendMode, ImageSampler};
 use vello_gpu::{Image as VelloImage, ImageSource, Resources, Scene as VelloScene};
 
-use crate::scene::{Entry, Geometry, Group, Image, Node, Path, PathStyle, Region, Scene, Text};
+use super::layers::Layers;
+use crate::gpu::Texture;
+use crate::scene::{Geometry, Group, Image, Node, Path, PathStyle, Region, Scene, Text};
 
 /// Record `scene` into `out` (which should be empty), with `view` mapping
 /// scene units to pixels. `resources` caches glyphs; it must belong to the
-/// render core `out` is rendered with.
+/// render core `out` is rendered with. Groups with effects are drawn as the
+/// textures in `layers` (rendered beforehand), or not at all if missing.
 ///
 /// With `only`, drawing is clipped to that region (device pixels) and
 /// leaves entirely outside it are skipped.
@@ -19,6 +22,7 @@ pub(crate) fn encode(
 	resources: &mut Resources,
 	view: Affine,
 	only: Option<&Region>,
+	layers: &Layers,
 ) {
 	if let Some(region) = only {
 		let mut clip = kurbo::BezPath::new();
@@ -33,10 +37,38 @@ pub(crate) fn encode(
 		out,
 		resources,
 		only,
+		layers,
+		origin: kurbo::Vec2::ZERO,
 	};
-	encoder.entry(scene.root_entry(), view);
+	encoder.entry(0, view);
 	if only.is_some() {
 		encoder.out.pop_clip();
+	}
+}
+
+/// Record the children of effect group `index` into `out`, for its layer
+/// texture whose top-left is at `origin` on the canvas. `transform` maps the
+/// children's coordinates to canvas pixels.
+pub(crate) fn encode_layer(
+	scene: &Scene,
+	out: &mut VelloScene,
+	resources: &mut Resources,
+	index: u32,
+	transform: Affine,
+	origin: kurbo::Vec2,
+	layers: &Layers,
+) {
+	let mut encoder = Encoder {
+		scene,
+		out,
+		resources,
+		only: None,
+		layers,
+		origin,
+	};
+	let to_layer = Affine::translate(-origin) * transform;
+	for &child in &scene.entry_at(index).children {
+		encoder.entry(child, to_layer);
 	}
 }
 
@@ -45,10 +77,15 @@ struct Encoder<'a> {
 	out: &'a mut VelloScene,
 	resources: &'a mut Resources,
 	only: Option<&'a Region>,
+	layers: &'a Layers,
+	/// Where the target's top-left is on the canvas (zero for the canvas).
+	origin: kurbo::Vec2,
 }
 
 impl Encoder<'_> {
-	fn entry(&mut self, entry: &Entry, transform: Affine) {
+	/// `transform` maps the node's parent coordinates to the target's pixels.
+	fn entry(&mut self, index: u32, transform: Affine) {
+		let entry = self.scene.entry_at(index);
 		if let Some(region) = self.only
 			&& let Some(bounds) = entry.node.leaf_bounds(transform)
 			&& !region.intersects(bounds.inflate(1.0, 1.0))
@@ -56,6 +93,7 @@ impl Encoder<'_> {
 			return;
 		}
 		match &entry.node {
+			Node::Group(group) if !group.effects.is_empty() => self.effect_group(index, group, transform),
 			Node::Group(group) => self.group(group, &entry.children, transform),
 			Node::Path(path) => self.path(path, transform),
 			Node::Text(text) => self.text(text, transform),
@@ -63,25 +101,73 @@ impl Encoder<'_> {
 		}
 	}
 
+	/// Push the vello layer for a group's clip, opacity and blend, if it needs one.
+	fn push_group_layer(&mut self, group: &Group, transform: Affine) -> bool {
+		if !group.needs_layer() {
+			return false;
+		}
+		// The clip is in the group's own coordinates.
+		self.out.set_transform(transform);
+		let blend = (group.blend != BlendMode::default()).then_some(group.blend);
+		let opacity = (group.opacity < 1.0).then_some(group.opacity.max(0.0));
+		self.out.push_layer(group.clip.as_ref(), blend, opacity, None, None);
+		true
+	}
+
 	fn group(&mut self, group: &Group, children: &[u32], parent: Affine) {
 		if !group.visible || children.is_empty() {
 			return;
 		}
 		let transform = parent * group.transform.0;
-		let layer = group.needs_layer();
-		if layer {
-			// The clip is in the group's own coordinates.
-			self.out.set_transform(transform);
-			let blend = (group.blend != BlendMode::default()).then_some(group.blend);
-			let opacity = (group.opacity < 1.0).then_some(group.opacity.max(0.0));
-			self.out.push_layer(group.clip.as_ref(), blend, opacity, None, None);
-		}
+		let layer = self.push_group_layer(group, transform);
 		for &child in children {
-			self.entry(self.scene.entry_at(child), transform);
+			self.entry(child, transform);
 		}
 		if layer {
 			self.out.pop_layer();
 		}
+	}
+
+	/// A group with effects: its rendered layer, under its clip, opacity and blend.
+	fn effect_group(&mut self, index: u32, group: &Group, parent: Affine) {
+		if !group.visible {
+			return;
+		}
+		let Some(layer) = self.layers.get(&index) else {
+			return; // nothing of it can be seen
+		};
+		let (x, y) = (layer.rect.x0 - self.origin.x, layer.rect.y0 - self.origin.y);
+		if let Some(region) = self.only
+			&& !region.intersects(layer.rect)
+		{
+			return;
+		}
+		let pushed = self.push_group_layer(group, parent * group.transform.0);
+		self.texture(&layer.texture, Affine::translate((x, y)), peniko::ImageQuality::Low, 1.0);
+		if pushed {
+			self.out.pop_layer();
+		}
+	}
+
+	fn texture(&mut self, texture: &Texture, transform: Affine, quality: peniko::ImageQuality, alpha: f32) {
+		let source = VelloImage {
+			image: ImageSource::external_texture(texture.id(), texture.region(), true),
+			sampler: ImageSampler {
+				x_extend: peniko::Extend::Pad,
+				y_extend: peniko::Extend::Pad,
+				quality,
+				alpha,
+			},
+		};
+		self.out.set_transform(transform);
+		self.out.reset_paint_transform();
+		self.out.set_paint(source);
+		self.out.fill_rect(&kurbo::Rect::new(
+			0.0,
+			0.0,
+			texture.width() as f64,
+			texture.height() as f64,
+		));
 	}
 
 	fn path(&mut self, path: &Path, parent: Affine) {
@@ -102,25 +188,12 @@ impl Encoder<'_> {
 	}
 
 	fn image(&mut self, image: &Image, parent: Affine) {
-		let texture = &image.texture;
-		let source = VelloImage {
-			image: ImageSource::external_texture(texture.id(), texture.region(), true),
-			sampler: ImageSampler {
-				x_extend: peniko::Extend::Pad,
-				y_extend: peniko::Extend::Pad,
-				quality: image.options.quality,
-				alpha: image.options.alpha,
-			},
-		};
-		self.out.set_transform(parent * image.transform.0);
-		self.out.reset_paint_transform();
-		self.out.set_paint(source);
-		self.out.fill_rect(&kurbo::Rect::new(
-			0.0,
-			0.0,
-			texture.width() as f64,
-			texture.height() as f64,
-		));
+		self.texture(
+			&image.texture,
+			parent * image.transform.0,
+			image.options.quality,
+			image.options.alpha,
+		);
 	}
 
 	fn text(&mut self, text: &Text, parent: Affine) {

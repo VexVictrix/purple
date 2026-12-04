@@ -4,7 +4,8 @@
 pub mod effect;
 pub mod params;
 
-pub use effect::{EFFECT_API, Effect, Filter};
+pub use effect::{EFFECT_API, Effect, Filter, Reach};
+pub(crate) use effect::EffectPlace;
 #[cfg(feature = "wesl")]
 pub use effect::{WESL_PACKAGE, wesl_compiler};
 pub use params::{EffectParams, ShaderField, ShaderParams};

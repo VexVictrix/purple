@@ -1,14 +1,15 @@
 use std::sync::{Arc, MutexGuard, Weak};
 
+use vello_gpu::kurbo;
 use vello_gpu::{ClearSettings, RectU16, RenderOptions, RenderTarget, Scene as VelloScene, TargetInit};
 
 use crate::Result;
 use crate::color::Color;
 use crate::gpu::Texture;
-use crate::gpu::{CoreState, Gpu, SharedCore};
+use crate::gpu::{CoreState, Gpu, SharedCore, TexturePool};
 use crate::math::{Affine, Dimensions};
 use crate::scene::{Region, Scene};
-use crate::shader::{CustomPass, Effect, EffectParams};
+use crate::shader::{CustomPass, Effect, EffectParams, EffectPlace};
 
 /// Canvas textures are allocated in steps of this many pixels, so resizing
 /// (e.g. dragging a window edge) rarely needs a new texture.
@@ -57,6 +58,10 @@ pub struct Canvas {
 	last: Option<LastRender>,
 	/// Copy of the canvas used by in-place effects; made on first use.
 	scratch: Option<Texture>,
+	/// Textures for groups with effects.
+	pool: TexturePool,
+	/// Encoding for those groups' layers; made on first use.
+	layer_encoding: Option<VelloScene>,
 	/// The renderer this canvas draws with (see [`RenderCore`](crate::gpu::RenderCore)).
 	core: SharedCore,
 }
@@ -73,6 +78,8 @@ impl Canvas {
 			draws: 0,
 			last: None,
 			scratch: None,
+			pool: TexturePool::default(),
+			layer_encoding: None,
 			core,
 		})
 	}
@@ -278,7 +285,25 @@ impl Canvas {
 			let mut core = lock(&self.core);
 			let core = &mut *core;
 			let only = partial.then_some(&damage);
-			crate::render::encode(scene, &mut self.encoding, &mut core.resources, self.view.0, only);
+			// Effect layers need only cover what's redrawn.
+			let size = self.texture.size();
+			let canvas = kurbo::Rect::new(0.0, 0.0, size.width as f64, size.height as f64);
+			let clip = only.and_then(Region::bounds).unwrap_or(canvas);
+			let layers = crate::render::render_layers(
+				scene,
+				self.view.0,
+				crate::render::LayerArea { clip, canvas },
+				&gpu,
+				core,
+				&mut self.pool,
+				&mut self.layer_encoding,
+			);
+			// If a layer fails, the rest still renders (without that group).
+			let (layers, layer_error) = match layers {
+				Ok(layers) => (layers, None),
+				Err(e) => (Default::default(), Some(e)),
+			};
+			crate::render::encode(scene, &mut self.encoding, &mut core.resources, self.view.0, only, &layers);
 			let bindings = gpu.read_bindings();
 			let result = core.renderer.render(
 				&self.encoding,
@@ -295,9 +320,13 @@ impl Canvas {
 			then(&mut encoder);
 			// vello requires the encoder be submitted before the next render.
 			gpu.submit([encoder.finish()]);
-			result
+			match layer_error {
+				Some(e) => Err(e),
+				None => result.map_err(Into::into),
+			}
 		};
 		self.encoding.reset();
+		self.pool.finish();
 		self.draws += 1;
 		self.last = Some(LastRender {
 			scene: Arc::downgrade(scene.token()),
@@ -337,7 +366,7 @@ impl Canvas {
 				depth_or_array_layers: 1,
 			},
 		);
-		effect.encode(&mut encoder, &scratch, &self.texture, &params.effect_bytes());
+		effect.encode(&mut encoder, &scratch, &self.texture, &params.effect_bytes(), EffectPlace::default());
 		gpu.submit([encoder.finish()]);
 		Ok(())
 	}
@@ -358,7 +387,7 @@ impl Canvas {
 		let mut encoder = gpu.device().create_command_encoder(&wgpu::CommandEncoderDescriptor {
 			label: Some("purple effect"),
 		});
-		effect.encode(&mut encoder, source, &self.texture, &params.effect_bytes());
+		effect.encode(&mut encoder, source, &self.texture, &params.effect_bytes(), EffectPlace::default());
 		gpu.submit([encoder.finish()]);
 		Ok(())
 	}

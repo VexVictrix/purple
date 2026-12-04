@@ -153,8 +153,7 @@ fn custom_pass_writes_the_canvas() {
 fn shader_mistakes_are_errors_not_panics() {
 	let gpu = gpu();
 	let err = Effect::new(&gpu, "fn effect(uv: vec2f, pixel: vec2f) -> vec4f { return nope; }")
-		.err()
-		.expect("unknown identifier should fail");
+		.expect_err("unknown identifier should fail");
 	assert!(err.to_string().contains("nope"), "{err}");
 	assert!(Effect::new(&gpu, "fn something_else() {}").is_err(), "missing effect()");
 	assert!(Effect::new(&gpu, "fn effect(uv: vec2f, pixel: vec2f) -> vec4f { return 1.0; }").is_err());
