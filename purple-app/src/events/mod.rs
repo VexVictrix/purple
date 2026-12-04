@@ -52,10 +52,11 @@ listener_signature!(
 #[derive(Debug, Default)]
 #[non_exhaustive]
 pub struct WindowEvents {
-	/// Draw a frame into `ctx.canvas`. Purple shows it afterwards. How often
-	/// depends on the window's [`Redraw`](super::Redraw) mode.
+	/// A frame is due: update `ctx.scene` (or draw into `ctx.canvas`). Purple
+	/// renders and shows it afterwards. How often depends on the window's
+	/// [`Redraw`](super::Redraw) mode.
 	pub frame: Event<ContextListener>,
-	/// The window (and its canvas, now cleared) changed size.
+	/// The window (and its canvas) changed size.
 	pub resized: Event<ContextListener>,
 	/// The user asked to close the window. It closes after the listeners
 	/// unless one calls [`ctx.keep_open()`](WindowContext::keep_open).

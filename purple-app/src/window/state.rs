@@ -1,4 +1,4 @@
-//! One window: its surface, backbuffer canvas, input, vars and events.
+//! One window: its surface, scene, backbuffer canvas, input, vars and events.
 //!
 //! Resize rules (each one fixed a real bug, keep them):
 //! - A `Resized` event reconfigures the surface and resizes the canvas right
@@ -28,7 +28,9 @@ use crate::events::WindowEvents;
 use crate::events::listeners::Listen;
 use crate::gpu::Gpu;
 use crate::input::types::WindowInput;
-use crate::math::Dimensions;
+use crate::color::Color;
+use crate::math::{Affine, Dimensions};
+use crate::scene::Scene;
 use crate::pacing::{self, Instant, PacingState, Redraw, Wake};
 use crate::window::CallbackFlags;
 use crate::{AppContext, Event, Input, Vars, WindowContext, WindowId, WindowSetup};
@@ -56,6 +58,11 @@ pub(crate) struct WindowState {
 	present_source: wgpu::BindGroup,
 	present_texture: vello_gpu::TextureId,
 	canvas: Canvas,
+	/// What the window shows; rendered into `canvas` after `frame`.
+	scene: Scene,
+	/// What the canvas showed right after the scene was last rendered: if it
+	/// still matches, the canvas shows the scene as it is now.
+	rendered: Option<Rendered>,
 	input: Input,
 	vars: Vars,
 	on: WindowEvents,
@@ -104,6 +111,8 @@ impl WindowState {
 			present_source,
 			present_texture,
 			canvas,
+			scene: gpu.create_scene(),
+			rendered: None,
 			input: Input::default(),
 			vars: Vars::new(id.0),
 			on: WindowEvents::default(),
@@ -124,12 +133,13 @@ impl WindowState {
 	/// A panic in it is returned as an error (the window is then dropped).
 	pub(crate) fn initialize(&mut self, app: &AppContext, init: impl FnOnce(&mut WindowSetup)) -> Result<()> {
 		let mut setup = WindowSetup {
+			scene: &mut self.scene,
+			canvas: &mut self.canvas,
 			on: &mut self.on,
 			vars: &mut self.vars,
 			app: *app,
 			id: self.id,
 			window: &self.window,
-			size: self.canvas.size(),
 		};
 		panic::catch_unwind(AssertUnwindSafe(|| init(&mut setup))).map_err(|payload| {
 			Error::Window(format!(
@@ -255,18 +265,32 @@ impl WindowState {
 		self.window.request_redraw();
 	}
 
-	/// Fire `frame`, then flush the canvas and show it.
+	/// Fire `frame`, then render the scene and show it.
 	fn frame(&mut self, app: &AppContext, flags: &mut CallbackFlags) {
 		let now = Instant::now();
 		let delta = now.duration_since(self.last_frame).as_secs_f64();
 		self.last_frame = now;
+		let draws = self.canvas.draw_count();
 		self.fire(app, delta, flags, |on| &mut on.frame, |l, ctx| l(ctx));
 		self.input.end_frame();
 		if flags.close {
 			return;
 		}
-		let unavailable = !self.present(app.gpu());
+		// A listener that drew into the canvas itself (rendered, ran an
+		// effect) is shown as it left it. Otherwise the scene is rendered,
+		// unless the canvas already shows this version of it.
+		let render = self.canvas.draw_count() == draws && self.rendered != Some(self.rendered_now());
+		let unavailable = !self.present(app.gpu(), render);
 		self.schedule(unavailable, Instant::now());
+	}
+
+	fn rendered_now(&self) -> Rendered {
+		Rendered {
+			scene_version: self.scene.version(),
+			draws: self.canvas.draw_count(),
+			background: self.canvas.background(),
+			view: self.canvas.view(),
+		}
 	}
 
 	/// Act on [`pacing::next_frame`] after a frame.
@@ -310,9 +334,10 @@ impl WindowState {
 		gpu.configure_surface(&self.surface, &self.surface_config);
 	}
 
-	/// Flush the canvas and show it. Returns `false` if there was no surface
-	/// texture to show it on (the frame is retried later), `true` otherwise.
-	fn present(&mut self, gpu: &Gpu) -> bool {
+	/// Render the scene into the canvas (if `render`), then show the canvas.
+	/// Returns `false` if there was no surface texture to show it on (the
+	/// frame is retried later), `true` otherwise.
+	fn present(&mut self, gpu: &Gpu, render: bool) -> bool {
 		// Show the frame at the size it was drawn for. On Wayland the window
 		// takes that size together with this frame (synchronized resize), so
 		// the content always fills the window exactly. If the window was resized
@@ -323,12 +348,15 @@ impl WindowState {
 		if canvas != Dimensions::new(latest.width.max(1), latest.height.max(1)) {
 			self.window.request_redraw();
 		}
+		let scene = render.then_some(&self.scene);
 		let frame = match self.surface.get_current_texture() {
 			wgpu::CurrentSurfaceTexture::Success(frame) | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
 			other => {
 				// Nothing to show on, but keep the canvas up to date.
-				if let Err(e) = self.canvas.flush() {
+				if let Err(e) = self.canvas.render_then(scene, |_| {}) {
 					error!("purple: rendering failed: {e}");
+				} else if render {
+					self.rendered = Some(self.rendered_now());
 				}
 				match other {
 					// Fixed by reconfiguring: draw again right away.
@@ -351,8 +379,10 @@ impl WindowState {
 			..Default::default()
 		});
 		let (presenter, source) = (&self.presenter, &self.present_source);
-		if let Err(e) = self.canvas.flush_then(|encoder| presenter.draw(encoder, &view, source)) {
+		if let Err(e) = self.canvas.render_then(scene, |encoder| presenter.draw(encoder, &view, source)) {
 			error!("purple: rendering failed: {e}");
+		} else if render {
+			self.rendered = Some(self.rendered_now());
 		}
 		present_notify(&self.window, self.surface_config.width, self.surface_config.height);
 		gpu.present(frame);
@@ -396,6 +426,7 @@ impl WindowState {
 	) {
 		let mut firing = event(&mut self.on).take();
 		let mut ctx = WindowContext {
+			scene: &mut self.scene,
 			canvas: &mut self.canvas,
 			input: &self.input,
 			vars: &mut self.vars,
@@ -446,6 +477,15 @@ impl WindowState {
 		}
 		self.window.request_redraw();
 	}
+}
+
+/// See [`WindowState::rendered`].
+#[derive(Clone, Copy, PartialEq)]
+struct Rendered {
+	scene_version: u64,
+	draws: u64,
+	background: Option<Color>,
+	view: Affine,
 }
 
 impl Drop for WindowState {

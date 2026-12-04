@@ -1,6 +1,6 @@
 # purple rewrite: notes and plan
 
-Status as of 2026-12-03: planning done and approved. Step 1 is done; next is step 2 (see "Current state of the tree" at the end).
+Status as of 2026-12-03: planning done and approved. Steps 1–3 are done; next is step 4 (damage) (see "Current state of the tree" at the end).
 
 ## Why the rewrite
 
@@ -162,8 +162,8 @@ w.on.frame += |s, ctx| {
 ### Implementation order
 
 1. ✅ Move files into the new layout with no behaviour change; tests stay green.
-2. Scene arena, node enum, retained API; flattening renderer via vello_gpu; Canvas renders Scenes; windows render `ctx.scene`.
-3. Immediate layers on the same arena: builder that replaces a group's children, call-site + key identity, `cached` fn-pointer memos with per-rebuild eviction, text/path caches.
+2. ✅ Scene arena, node enum, retained API; flattening renderer via vello_gpu; Canvas renders Scenes; windows render `ctx.scene`.
+3. ✅ Immediate layers on the same arena: builder that replaces a group's children, call-site + key identity, `cached` fn-pointer memos with per-rebuild eviction, text/path caches.
 4. Damage: one dirty → region pass for both kinds, keyed/cached hash diffing against the previous build, partial redraw.
 5. Layer effects, texture pool, `Reach`.
 6. Tiling, the `Global` fallback, layer caching.
@@ -183,7 +183,33 @@ w.on.frame += |s, ctx| {
 
 ## Current state of the tree
 
-Step 1 is done. The tree builds; every test, clippy (native, `--no-default-features`, wasm), docs, `smoke` and the resize check pass. Nothing is committed yet (git still shows the old root files as deleted and the new folders as untracked).
+Step 1 is committed (`73dafbf`, version 0.1.2).
+
+Step 3 is done (not committed yet; step 2 isn't either). Tests, clippy (native, `--no-default-features`, wasm), docs, `smoke` (all PASS), the resize check (600 frames, 0 mismatched), `application`, `windows` and `effects` pass. What it did:
+- `scene/immediate.rs`: `scene.immediate(parent) -> Layer` (a `Copy` handle; `layer.group()` is its `NodeId<Group>`, and `scene[layer]` is the group). `scene.draw(layer) -> Builder`: it detaches the layer's children, the builder appends new ones, and dropping it frees whatever of the old build wasn't reused. One version bump per build (the layer is stamped changed), not one per node
+- `Builder`: `add(node)`, `fill`, `stroke`, `text(str, style, transform) -> size`, `draw_text(layout, transform)`, `image`/`image_with`, `group(Group, f)`, `transformed(affine, f)`, `keyed(key, f)`, `cached(&deps, fn)`, `fonts()`
+- Identity = hash of (enclosing keyed/cached identity, `#[track_caller]` call site, key) plus an occurrence count within the build, so unkeyed loops still get distinct identities by position. `cached` stores the deps' hash (`D: Hash + ?Sized`, std `DefaultHasher`) and, on a hit, *moves* the old group (subtree and all) into the new build. Nested caches inside a reused group survive because their nodes are still alive; an entry is evicted when it wasn't used in the build and its node was freed with the old build. Per-rebuild eviction, never per frame: an undrawn layer keeps everything
+- `keyed` groups are always rebuilt; for now they only scope the identities of `cached` calls inside them. Step 4 compares their output with the previous build for damage
+- Text: `TextLayout` now wraps an `Arc` (cheap clones); each layer caches layouts by (text, style) hash and evicts per build (`TextStyle::hash_into`, `text/style.rs` split out of `layout.rs`). No path cache: vello_gpu flattens every render and has no API to keep flattened paths, and kurbo shape → `BezPath` is cheap. Revisit if profiling says so
+- Scenes have optional `Fonts` (`Scene::with_fonts`, `Gpu::create_scene`); window scenes get the GPU's. `Builder::text` panics without fonts, with a message saying how to get them
+- `Paint::Gradient` and `PathStyle::Stroke` are boxed, so a `Node` (arena slot) is at most 160 bytes, down from ~320 (`nodes_stay_small` test)
+- `effects`, `resize`, `windows`' shapes window, the web demo and the `window_macro` test draw through immediate layers; `application` and the `pixels` window stay retained
+
+Step 2 is done (not committed yet). Every test, clippy (native, `--no-default-features`, wasm), docs, `smoke` (all PASS) and the resize check (600 frames, 0 mismatched) pass; `application`, `windows`, `effects` and `headless` run. What it did, and where it differs from the sketch above:
+- `scene/arena.rs` (slots + generations + free list), `handle.rs` (`NodeId<K = Node>`, `erase()`), `node.rs` (`Node` enum: `Group`, `Path`, `Text`, `Image`; sealed `Kind` trait for typed indexing), `mod.rs` (`Scene`: `root`, `add`, `insert`, `group`, `remove`, `clear`, `move_to`, `get`/`get_mut`, `Index`/`IndexMut`, `children`, `parent`, `len`, `capacity`, `version`, `changed_since`)
+- The leaf for shapes is **`Path`** (`Path::fill(&shape, paint)`, `Path::stroke(&shape, paint, stroke)`), not `Shape`: kurbo's `Shape` trait already has that name in the prelude. Rectangles stay rectangles (`Geometry::Rect`) for vello's fast path
+- `scene.group(parent)` instead of `scene.retained(parent)`: in step 2 every group is retained; step 3 adds `scene.immediate(parent)`
+- Change tracking is **versions, not dirty bits**: every change bumps `scene.version()` and stamps the node (`changed`) and its ancestors (`subtree`). Nothing has to be cleared after a render, so several canvases can render one `&Scene` and each compare against the version it last drew. Step 4's damage pass can use the same stamps (`changed_since`), plus old bounds
+- `Custom(Box<dyn Draw>)` isn't there yet; it fits naturally once step 3's builder exists (a custom node draws through the same builder)
+- `render/vello.rs` flattens the whole tree into the canvas's vello scene every render; a group needs a vello layer only for opacity < 1, a clip or a non-normal blend
+- `Canvas` has no drawing calls left: `render(&scene)`, `set_background(Option<Color>)` (what a render starts from; `None` draws over the pixels), `set_view(Affine)`, `clear(color)` (now, a plain clear pass; `resize` uses it too), effects, `custom_pass`, `read_pixels(&self)`, and `draw_count()` (bumped by anything that changes the pixels)
+- Windows: `w.scene` / `ctx.scene` and `w.canvas` on `WindowSetup`. After `frame`, the window renders its scene unless a `frame` listener drew into `ctx.canvas` itself (its `draw_count` moved: e.g. render + effects), or the canvas already shows this scene version with the same background and view (so an idle `OnDemand` window doesn't re-render). `Canvas::render_then` replaces `flush_then`
+- Examples that animate everything rebuild the scene each frame (`scene.clear(root)` then `add`), which is what step 3's immediate layers make cheap and tidy; `application` and the web example's second window keep retained nodes and change them
+- `examples/effects.rs` finds its shaders through `CARGO_MANIFEST_DIR`, so it runs from the repo root too
+
+Step 1 notes follow.
+
+Step 1 is done. The tree builds; every test, clippy (native, `--no-default-features`, wasm), docs, `smoke` and the resize check pass. (Committed as `73dafbf`.)
 
 What step 1 did:
 - root virtual workspace `Cargo.toml`; crates `purple-gfx/`, `purple-app/`, `purple-macros/`

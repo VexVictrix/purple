@@ -14,53 +14,58 @@ fn main() {
 	let gpu = Gpu::new_blocking().expect("no GPU adapter");
 	let mut canvas = gpu.create_canvas(640, 360).unwrap();
 	let id = Affine::IDENTITY;
+	let fonts = gpu.fonts();
 
-	canvas.clear(Color::rgb(250, 248, 255));
-	canvas.fill(
-		&rounded_rect(24.0, 24.0, 592.0, 312.0, 18.0),
-		Color::rgb(36, 22, 54),
-		id,
+	let mut scene = Scene::new();
+	let root = scene.root();
+	scene.add(
+		root,
+		Path::fill(&rounded_rect(24.0, 24.0, 592.0, 312.0, 18.0), Color::rgb(36, 22, 54)),
+	);
+	let text = |s: &str, style: TextStyle, x: f64, y: f64| Text::new(fonts, s, &style).with_transform(id.translate(x, y));
+	scene.add(
+		root,
+		text("purple", TextStyle::new(64.0, Color::rgb(200, 150, 255)).bold(), 56.0, 48.0),
+	);
+	scene.add(
+		root,
+		text(
+			"Text is shaped by parley and drawn by vello_gpu. This paragraph wraps at 520 pixels and is centred.",
+			TextStyle::new(22.0, Color::rgb(235, 230, 245))
+				.with_max_width(520.0)
+				.with_align(Alignment::Center),
+			60.0,
+			150.0,
+		),
+	);
+	scene.add(
+		root,
+		text(
+			"italic · underlined · struck · spaced",
+			TextStyle::new(20.0, Color::rgb(255, 190, 120)),
+			60.0,
+			250.0,
+		),
+	);
+	let (x, y) = (60.0, 290.0);
+	scene.add(root, text("italic", TextStyle::new(20.0, Color::WHITE).italic(), x, y));
+	scene.add(
+		root,
+		text("underlined", TextStyle::new(20.0, Color::WHITE).underlined(), x + 80.0, y),
+	);
+	scene.add(root, text("struck", TextStyle::new(20.0, Color::WHITE).struck(), x + 210.0, y));
+	scene.add(
+		root,
+		text(
+			"spaced",
+			TextStyle::new(20.0, Color::WHITE).with_letter_spacing(4.0),
+			x + 300.0,
+			y,
+		),
 	);
 
-	canvas.text(
-		"purple",
-		&TextStyle::new(64.0, Color::rgb(200, 150, 255)).bold(),
-		id.translate(56, 48),
-	);
-	canvas.text(
-		"Text is shaped by parley and drawn by vello_gpu. This paragraph wraps at 520 pixels and is centred.",
-		&TextStyle::new(22.0, Color::rgb(235, 230, 245))
-			.with_max_width(520.0)
-			.with_align(Alignment::Center),
-		id.translate(60, 150),
-	);
-	canvas.text(
-		"italic · underlined · struck · spaced",
-		&TextStyle::new(20.0, Color::rgb(255, 190, 120)),
-		id.translate(60, 250),
-	);
-	let x = 60.0;
-	let y = 290.0;
-	canvas.text(
-		"italic",
-		&TextStyle::new(20.0, Color::WHITE).italic(),
-		id.translate(x, y),
-	);
-	canvas.text(
-		"underlined",
-		&TextStyle::new(20.0, Color::WHITE).underlined(),
-		id.translate(x + 80.0, y),
-	);
-	canvas.text(
-		"struck",
-		&TextStyle::new(20.0, Color::WHITE).struck(),
-		id.translate(x + 210.0, y),
-	);
-	canvas.text(
-		"spaced",
-		&TextStyle::new(20.0, Color::WHITE).with_letter_spacing(4.0),
-		id.translate(x + 300.0, y),
-	);
+	canvas.set_background(Color::rgb(250, 248, 255));
+	canvas.render(&scene).unwrap();
 
 	let pixels = pollster::block_on(canvas.read_pixels()).unwrap();
 	image::save_buffer(

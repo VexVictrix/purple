@@ -33,12 +33,14 @@ fn basics(w: &mut WindowSetup) {
 			ctx.app().exit();
 		}
 	};
+	let layer = w.scene.immediate(w.scene.root());
 	w.on.frame += move |ctx| {
+		let mut g = ctx.scene.draw(layer);
 		for p in &trail {
-			ctx.canvas.fill(&circle(p.x, p.y, 3.0), Color::WHITE, Affine::IDENTITY);
+			g.fill(&circle(p.x, p.y, 3.0), Color::WHITE);
 		}
-		ctx.canvas
-			.fill(&circle(pos.x, pos.y, 20.0), Color::WHITE, Affine::IDENTITY);
+		g.fill(&circle(pos.x, pos.y, 20.0), Color::WHITE);
+		drop(g);
 		let _ = &label;
 		println!("{hits} hits, {} points", trail.len());
 		let _score = Score { hits };

@@ -43,9 +43,9 @@ pub(crate) struct GpuInner {
 
 /// A vello renderer with its own glyph atlas and image cache.
 ///
-/// Every canvas draws with one core and keeps it for life (text in its
-/// scene refers to glyphs cached in that core). Canvases sharing a core
-/// take turns flushing, so code that flushes from several threads at once
+/// Every canvas draws with one core and keeps it for life (it caches the
+/// glyphs of the text it renders). Canvases sharing a core take turns
+/// rendering, so code that renders from several threads at once
 /// can give each thread its own core with [`Gpu::create_render_core`].
 /// [`Gpu::create_canvas`] uses the GPU's default core.
 ///
@@ -320,6 +320,12 @@ impl Gpu {
 	}
 
 	/// A new transparent texture, for uploading pixels into.
+	/// An empty [`Scene`](crate::scene::Scene) that draws text with this
+	/// GPU's [fonts](Self::fonts) in its immediate layers.
+	pub fn create_scene(&self) -> crate::scene::Scene {
+		crate::scene::Scene::with_fonts(self.fonts().clone())
+	}
+
 	pub fn create_texture(&self, width: u32, height: u32) -> Result<Texture> {
 		Texture::new(self, Dimensions::new(width, height), wgpu::TextureUsages::empty())
 	}

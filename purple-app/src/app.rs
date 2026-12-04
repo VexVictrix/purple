@@ -186,7 +186,7 @@ impl AppContext<'_> {
 	/// app.create_window(config, |w| {
 	///     let hits = w.var(0u32);
 	///     w.on.mouse_down += move |ctx, _| ctx[hits] += 1;
-	///     w.on.frame += move |ctx| { /* draw into ctx.canvas */ };
+	///     w.on.frame += move |ctx| { /* change ctx.scene */ };
 	/// })?;
 	/// ```
 	///

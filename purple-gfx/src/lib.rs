@@ -1,21 +1,25 @@
 //! purple-gfx: 2D graphics on [wgpu](https://wgpu.rs) and vello, with no
 //! windowing. Windows live in `purple-app`, which re-exports this crate.
 //!
-//! Create a [`Gpu`](gpu::Gpu), make [`Canvas`](canvas::Canvas)es and
-//! [`Texture`](gpu::Texture)s, draw shapes, text and images, run
-//! [effects](shader::Effect), [`flush`](canvas::Canvas::flush).
+//! Create a [`Gpu`](gpu::Gpu), describe what to draw in a
+//! [`Scene`](scene::Scene) (shapes, text, images, in groups), render it
+//! into a [`Canvas`](canvas::Canvas), run [effects](shader::Effect) on the
+//! pixels.
 //!
-//! All sizes and coordinates are physical pixels.
+//! Canvas and texture sizes are physical pixels; scene coordinates are
+//! scene units, mapped to pixels by the canvas's view.
 //!
 //! ```no_run
 //! use purple_gfx::prelude::*;
 //!
 //! # fn main() -> purple_gfx::Result<()> {
 //! let gpu = Gpu::new_blocking()?;
+//! let mut scene = Scene::new();
+//! scene.add(scene.root(), Path::fill(&circle(128.0, 128.0, 64.0), Color::RED));
+//!
 //! let mut canvas = gpu.create_canvas(256, 256)?;
-//! canvas.clear(Color::WHITE);
-//! canvas.fill(&circle(128.0, 128.0, 64.0), Color::RED, Affine::IDENTITY);
-//! canvas.flush()?;
+//! canvas.set_background(Color::WHITE);
+//! canvas.render(&scene)?;
 //! # Ok(())
 //! # }
 //! ```
@@ -38,6 +42,7 @@ mod error;
 pub mod gpu;
 pub mod math;
 pub mod prelude;
+mod render;
 pub mod scene;
 pub mod shader;
 pub mod text;

@@ -33,7 +33,7 @@ fn main(app: &AppContext) -> purple_app::Result<()> {
 		|w| {
 			// Compile WESL to WGSL at runtime. A build.rs with
 			// `CompileResult::write_artifact` works the same way, at compile time.
-			let ripple_wgsl = purple_app::shader::wesl_compiler("examples/shaders")
+			let ripple_wgsl = purple_app::shader::wesl_compiler(concat!(env!("CARGO_MANIFEST_DIR"), "/examples/shaders"))
 				.compile_module(&"package::ripple".parse().unwrap())
 				.unwrap_or_else(|e| panic!("{e}"))
 				.to_string();
@@ -62,38 +62,42 @@ fn main(app: &AppContext) -> purple_app::Result<()> {
 				_ => {}
 			};
 
+			let layer = w.scene.immediate(w.scene.root());
 			w.on.frame += move |ctx| {
 				exit_after_frames(ctx, frames);
 				ctx[time] += ctx.delta() as f32;
 				let size = ctx.size().to_f64();
-				let canvas = &mut ctx.canvas;
+				// An immediate layer: redrawn every frame, since it follows the size.
+				let mut g = ctx.scene.draw(layer);
 				let id = Affine::IDENTITY;
-				canvas.clear(Color::rgb(30, 20, 50));
 				for i in 0..12 {
 					let x = size.width * (i as f64 + 0.5) / 12.0;
 					let hue = i as u8 * 20;
-					canvas.fill(
+					g.fill(
 						&circle(x, size.height * 0.62, 28.0),
 						Color::rgb(255 - hue, 90 + hue / 2, 160 + hue / 3),
-						id,
 					);
 				}
-				canvas.fill(
+				g.fill(
 					&rounded_rect(40.0, 40.0, size.width - 80.0, 120.0, 20.0),
 					Color::rgb(90, 50, 160),
-					id,
 				);
-				canvas.text(
+				g.text(
 					"Effects run after drawing",
 					&TextStyle::new(36.0, Color::WHITE).bold(),
 					id.translate(70, 62),
 				);
-				canvas.text(
+				g.text(
 					"click to move the ripple · G greyscale · Space ripple",
 					&TextStyle::new(18.0, Color::rgb(220, 205, 245)),
 					id.translate(72, 112),
 				);
+				drop(g);
 
+				// Render now, so the effects can run on the pixels. The window
+				// then shows the canvas as the effects left it.
+				ctx.canvas.set_background(Color::rgb(30, 20, 50));
+				ctx.canvas.render(ctx.scene).unwrap();
 				if ctx.vars[use_ripple] {
 					let params = RippleParams {
 						time: ctx.vars[time],

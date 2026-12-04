@@ -4,6 +4,8 @@
 
 pub mod fonts;
 pub mod layout;
+pub mod style;
 
 pub use fonts::Fonts;
-pub use layout::{Alignment, TextLayout, TextStyle};
+pub use layout::TextLayout;
+pub use style::{Alignment, TextStyle};

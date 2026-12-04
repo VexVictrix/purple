@@ -82,6 +82,7 @@ fn resize_test(w: &mut WindowSetup, auto_at_start: bool) {
 		_ => {}
 	};
 
+	let layer = w.scene.immediate(w.scene.root());
 	w.on.frame += |ctx| {
 		frames += 1;
 		let dt = ctx.delta().min(0.1);
@@ -140,49 +141,50 @@ fn resize_test(w: &mut WindowSetup, auto_at_start: bool) {
 
 		let (w, h) = (canvas_size.width as f64, canvas_size.height as f64);
 		let id = Affine::IDENTITY;
-		let canvas = &mut ctx.canvas;
-		canvas.clear(if mismatch {
+		ctx.canvas.set_background(if mismatch {
 			Color::rgb(160, 0, 0)
 		} else {
 			Color::rgb(24, 16, 36)
 		});
+		// An immediate layer: redrawn every frame, since it follows the size.
+		let mut g = ctx.scene.draw(layer);
 
 		// Grid every 50 px from the top-left.
 		let grid = Color::rgb(50, 40, 70);
 		let thin = Stroke::new(1.0);
 		let mut x = 50.0;
 		while x < w {
-			canvas.stroke(&line(x + 0.5, 0.0, x + 0.5, h), grid, &thin, id);
+			g.stroke(&line(x + 0.5, 0.0, x + 0.5, h), grid, &thin);
 			x += 50.0;
 		}
 		let mut y = 50.0;
 		while y < h {
-			canvas.stroke(&line(0.0, y + 0.5, w, y + 0.5), grid, &thin, id);
+			g.stroke(&line(0.0, y + 0.5, w, y + 0.5), grid, &thin);
 			y += 50.0;
 		}
 
 		// Diagonals.
 		let diag = Color::rgb(120, 90, 170);
-		canvas.stroke(&line(0.0, 0.0, w, h), diag, &Stroke::new(2.0), id);
-		canvas.stroke(&line(w, 0.0, 0.0, h), diag, &Stroke::new(2.0), id);
+		g.stroke(&line(0.0, 0.0, w, h), diag, &Stroke::new(2.0));
+		g.stroke(&line(w, 0.0, 0.0, h), diag, &Stroke::new(2.0));
 
 		// Sweeping bar, once across every 2 seconds.
 		let bar_x = (bar_time * 0.5).fract() * w;
-		canvas.fill(&rect(bar_x - 4.0, 0.0, 8.0, h), Color::rgb(255, 170, 60), id);
+		g.fill(&rect(bar_x - 4.0, 0.0, 8.0, h), Color::rgb(255, 170, 60));
 
 		// Centre marker.
-		canvas.stroke(&circle(w / 2.0, h / 2.0, 40.0), Color::WHITE, &Stroke::new(2.0), id);
+		g.stroke(&circle(w / 2.0, h / 2.0, 40.0), Color::WHITE, &Stroke::new(2.0));
 
 		// Corner squares.
 		let s = 16.0;
-		canvas.fill(&rect(0.0, 0.0, s, s), Color::RED, id);
-		canvas.fill(&rect(w - s, 0.0, s, s), Color::GREEN, id);
-		canvas.fill(&rect(0.0, h - s, s, s), Color::BLUE, id);
-		canvas.fill(&rect(w - s, h - s, s, s), Color::rgb(255, 255, 0), id);
+		g.fill(&rect(0.0, 0.0, s, s), Color::RED);
+		g.fill(&rect(w - s, 0.0, s, s), Color::GREEN);
+		g.fill(&rect(0.0, h - s, s, s), Color::BLUE);
+		g.fill(&rect(w - s, h - s, s, s), Color::rgb(255, 255, 0));
 
 		// 1-pixel border on the outermost pixels.
-		canvas.stroke(&rect(0.5, 0.5, w - 1.0, h - 1.0), Color::WHITE, &thin, id);
+		g.stroke(&rect(0.5, 0.5, w - 1.0, h - 1.0), Color::WHITE, &thin);
 
-		canvas.text(&info, &TextStyle::new(16.0, Color::WHITE), id.translate(28, 28));
+		g.text(&info, &TextStyle::new(16.0, Color::WHITE), id.translate(28, 28));
 	};
 }

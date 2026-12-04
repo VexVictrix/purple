@@ -1,45 +1,54 @@
 use std::sync::MutexGuard;
 
-use vello_gpu::kurbo::{self, Shape, Stroke};
-use vello_gpu::peniko::{self, ImageSampler};
-use vello_gpu::{ClearSettings, Image, ImageSource, RenderOptions, RenderTarget, Scene, TargetInit};
+use vello_gpu::{ClearSettings, RenderOptions, RenderTarget, Scene as VelloScene, TargetInit};
 
 use crate::Result;
 use crate::color::Color;
-use crate::color::{ImageOptions, Paint};
 use crate::gpu::Texture;
 use crate::gpu::{CoreState, Gpu, SharedCore};
 use crate::math::{Affine, Dimensions};
+use crate::scene::Scene;
 use crate::shader::{CustomPass, Effect, EffectParams};
-use crate::text::{TextLayout, TextStyle};
-use parley::PositionedLayoutItem;
-
-/// Curve flattening tolerance, in pixels.
-const TOLERANCE: f64 = 0.1;
 
 /// Canvas textures are allocated in steps of this many pixels, so resizing
 /// (e.g. dragging a window edge) rarely needs a new texture.
 const SIZE_STEP: u32 = 256;
 
-/// Something you draw into, backed by its own GPU texture.
+/// Pixels that [`Scene`]s are rendered into, backed by a GPU texture.
 ///
-/// Drawing calls only record into a vello scene; [`Canvas::flush`] renders
-/// them. Contents persist between flushes: new drawing goes on top of what
-/// is already there until you [`clear`](Canvas::clear) it.
+/// [`render`](Canvas::render) draws a scene, through the canvas's
+/// [view](Canvas::set_view) (scene units to pixels), over its
+/// [background](Canvas::set_background). Effects and custom passes work on
+/// the pixels afterwards. The pixels stay until the next render, resize or
+/// [`clear`](Canvas::clear), so the texture can be drawn elsewhere (an
+/// [`Image`](crate::scene::Image) node) any number of times.
 ///
-/// Coordinates are physical pixels, origin top-left.
+/// ```no_run
+/// use purple_gfx::prelude::*;
+///
+/// # fn main() -> purple_gfx::Result<()> {
+/// let gpu = Gpu::new_blocking()?;
+/// let mut canvas = gpu.create_canvas(256, 256)?;
+/// let mut scene = Scene::new();
+/// scene.add(scene.root(), Path::fill(&circle(128.0, 128.0, 64.0), Color::RED));
+/// canvas.set_background(Color::WHITE);
+/// canvas.render(&scene)?;
+/// # Ok(())
+/// # }
+/// ```
 pub struct Canvas {
 	texture: Texture,
-	scene: Scene,
-	/// What happens to the existing pixels at the next flush.
-	clear: Option<Color>,
-	dirty: bool,
-	/// Textures the pending scene samples; kept alive until it is rendered.
-	deps: Vec<Texture>,
+	/// Reused between renders; empty outside of one.
+	encoding: VelloScene,
+	/// What a render starts from: this color, or the existing pixels.
+	background: Option<Color>,
+	/// Scene units to pixels.
+	view: Affine,
+	/// Counts renders, clears, effects, custom passes and resizes.
+	draws: u64,
 	/// Copy of the canvas used by in-place effects; made on first use.
 	scratch: Option<Texture>,
 	/// The renderer this canvas draws with (see [`RenderCore`](crate::gpu::RenderCore)).
-	/// Text in the scene refers to glyphs cached in it.
 	core: SharedCore,
 }
 
@@ -48,24 +57,19 @@ impl Canvas {
 		let texture = Texture::new(gpu, size, wgpu::TextureUsages::RENDER_ATTACHMENT)?;
 		// wgpu zero-initializes textures, so a new canvas is already transparent.
 		Ok(Self {
-			scene: Scene::new(size.width as u16, size.height as u16),
+			encoding: VelloScene::new(size.width as u16, size.height as u16),
 			texture,
-			clear: None,
-			dirty: false,
-			deps: Vec::new(),
+			background: Some(Color::TRANSPARENT),
+			view: Affine::IDENTITY,
+			draws: 0,
 			scratch: None,
 			core,
 		})
 	}
 
-	fn lock_core(&self) -> MutexGuard<'_, CoreState> {
-		// A panic while rendering leaves nothing half-written that later
-		// renders depend on, so poisoning is ignored.
-		self.core.lock().unwrap_or_else(|e| e.into_inner())
-	}
 
-	/// Change the size. Contents and pending drawing are discarded and the
-	/// canvas becomes transparent. Does nothing if the size is unchanged.
+	/// Change the size. The pixels are discarded (the canvas becomes
+	/// transparent). Does nothing if the size is unchanged.
 	///
 	/// The texture is only reallocated when the new size doesn't fit it, or
 	/// fits it with a lot to spare; otherwise the canvas just uses less or
@@ -88,12 +92,9 @@ impl Canvas {
 			let extent = Dimensions::new(step(width), step(height));
 			Texture::new(&gpu, extent, wgpu::TextureUsages::RENDER_ATTACHMENT)?.with_size(size)
 		};
-		self.scene.reset_and_resize(width as u16, height as u16);
-		self.deps.clear();
+		self.encoding.reset_and_resize(width as u16, height as u16);
 		// The reused part still holds old pixels.
-		self.clear = Some(Color::TRANSPARENT);
-		self.dirty = true;
-		Ok(())
+		self.clear(Color::TRANSPARENT)
 	}
 
 	pub fn size(&self) -> Dimensions<u32> {
@@ -108,203 +109,107 @@ impl Canvas {
 		self.texture.height()
 	}
 
-	/// The texture this canvas renders into. Its contents are only up to
-	/// date after [`Canvas::flush`].
+	/// The texture this canvas renders into.
 	pub fn texture(&self) -> &Texture {
 		&self.texture
 	}
 
-	/// Whether there is drawing waiting for [`Canvas::flush`].
-	pub fn is_dirty(&self) -> bool {
-		self.dirty
+	/// What [`render`](Self::render) starts from: `Some(color)` fills the
+	/// canvas first (transparent by default), `None` draws over the pixels
+	/// already there.
+	pub fn set_background(&mut self, background: impl Into<Option<Color>>) {
+		self.background = background.into();
 	}
 
-	/// Discard pending drawing and fill the canvas with `color` at the next flush.
-	pub fn clear(&mut self, color: impl Into<Color>) {
-		self.scene.reset();
-		self.deps.clear();
-		self.clear = Some(color.into());
-		self.dirty = true;
+	pub fn background(&self) -> Option<Color> {
+		self.background
 	}
 
-	pub fn fill(&mut self, shape: &impl Shape, paint: impl Into<Paint>, transform: Affine) {
-		self.prepare(paint.into().into(), transform);
-		match shape.as_rect() {
-			Some(rect) => self.scene.fill_rect(&rect),
-			None => self.scene.fill_path(&shape.to_path(TOLERANCE)),
-		}
+	/// Map scene units to this canvas's pixels (identity by default: one
+	/// unit per pixel). Include the display's scale factor here to draw in
+	/// logical units.
+	pub fn set_view(&mut self, view: Affine) {
+		self.view = view;
 	}
 
-	pub fn stroke(&mut self, shape: &impl Shape, paint: impl Into<Paint>, stroke: &Stroke, transform: Affine) {
-		self.prepare(paint.into().into(), transform);
-		self.scene.set_stroke(stroke.clone());
-		match shape.as_rect() {
-			Some(rect) => self.scene.stroke_rect(&rect),
-			None => self.scene.stroke_path(&shape.to_path(TOLERANCE)),
-		}
+	pub fn view(&self) -> Affine {
+		self.view
 	}
 
-	/// Draw a texture with its top-left corner at the transform's origin.
-	pub fn draw_texture(&mut self, texture: &Texture, transform: Affine) {
-		self.draw_texture_with(texture, transform, ImageOptions::default());
+	/// Counts everything that changed the pixels (renders, clears, effects,
+	/// custom passes, resizes): if it didn't change, neither did they.
+	pub fn draw_count(&self) -> u64 {
+		self.draws
 	}
 
-	pub fn draw_texture_with(&mut self, texture: &Texture, transform: Affine, options: ImageOptions) {
-		let image = Image {
-			image: ImageSource::external_texture(texture.id(), texture.region(), true),
-			sampler: ImageSampler {
-				x_extend: peniko::Extend::Pad,
-				y_extend: peniko::Extend::Pad,
-				quality: options.quality,
-				alpha: options.alpha,
-			},
-		};
-		self.prepare(image.into(), transform);
-		self.scene.fill_rect(&kurbo::Rect::new(
-			0.0,
-			0.0,
-			texture.width() as f64,
-			texture.height() as f64,
-		));
-		self.deps.push(texture.clone());
-	}
-
-	/// Draw another canvas. Its pending drawing is flushed first, so you get
-	/// what it shows right now.
-	///
-	/// The pixels are sampled when *this* canvas flushes, so changing and
-	/// flushing `source` again before that shows the newer contents.
-	pub fn draw_canvas(&mut self, source: &mut Canvas, transform: Affine) -> Result<()> {
-		source.flush()?;
-		self.draw_texture(&source.texture, transform);
+	/// Fill the canvas with `color` now.
+	pub fn clear(&mut self, color: impl Into<Color>) -> Result<()> {
+		let color: Color = color.into();
+		let [r, g, b, a] = color.premultiplied().map(|c| c as f64 / 255.0);
+		let gpu = self.texture.gpu();
+		let mut encoder = gpu.device().create_command_encoder(&wgpu::CommandEncoderDescriptor {
+			label: Some("purple canvas clear"),
+		});
+		let _ = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+			label: Some("purple canvas clear"),
+			color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+				view: self.texture.view(),
+				depth_slice: None,
+				resolve_target: None,
+				ops: wgpu::Operations {
+					load: wgpu::LoadOp::Clear(wgpu::Color { r, g, b, a }),
+					store: wgpu::StoreOp::Store,
+				},
+			})],
+			depth_stencil_attachment: None,
+			timestamp_writes: None,
+			occlusion_query_set: None,
+			multiview_mask: None,
+		});
+		gpu.submit([encoder.finish()]);
+		self.draws += 1;
 		Ok(())
 	}
 
-	/// Draw a text layout with its top-left corner at the transform's origin.
-	/// Colors come from the layout's style. Returns the layout's size (before
-	/// the transform), handy for placing what comes next.
-	pub fn draw_text(&mut self, text: &TextLayout, transform: Affine) -> Dimensions<f64> {
-		let core = self.core.clone();
-		let mut core = core.lock().unwrap_or_else(|e| e.into_inner());
-		self.scene.set_transform(transform.0);
-		self.scene.reset_paint_transform();
-		for line in text.layout.lines() {
-			for item in line.items() {
-				let PositionedLayoutItem::GlyphRun(glyph_run) = item else {
-					continue;
-				};
-				let style = glyph_run.style();
-				let run = glyph_run.run();
-				self.scene.set_paint(peniko::Color::from(style.brush));
-				// Variable-font axis positions (empty for static fonts).
-				let coords: Vec<i16> = run.normalized_coords().iter().map(|c| c.to_bits()).collect();
-				let mut builder = self
-					.scene
-					.glyph_run(&mut core.resources, run.font())
-					.font_size(run.font_size())
-					.normalized_coords(&coords)
-					.hint(true);
-				if run.synthesis().embolden() {
-					// Synthetic bold for fonts without a bold face (e.g. the
-					// bundled Inter Regular): grow outlines ~1/48 em per side.
-					let amount = run.font_size() as f64 / 48.0;
-					builder = builder.font_embolden(glifo::FontEmbolden::new(kurbo::Diagonal2::new(amount, amount)));
-				}
-				if let Some(degrees) = run.synthesis().skew() {
-					// Synthetic italic for fonts without an italic face.
-					builder = builder.glyph_transform(kurbo::Affine::skew((-degrees as f64).to_radians().tan(), 0.0));
-				}
-				let glyphs = glyph_run.positioned_glyphs().map(|g| glifo::Glyph {
-					id: g.id,
-					x: g.x,
-					y: g.y,
-				});
-				// Glyphs a font can't draw are skipped; the rest still render.
-				let _ = builder.fill_glyphs(glyphs);
-
-				let metrics = run.font_metrics();
-				for (decoration, default_offset, default_size) in [
-					(&style.underline, metrics.underline_offset, metrics.underline_size),
-					(
-						&style.strikethrough,
-						metrics.strikethrough_offset,
-						metrics.strikethrough_size,
-					),
-				] {
-					let Some(decoration) = decoration else { continue };
-					let size = decoration.size.unwrap_or(default_size) as f64;
-					let y = (glyph_run.baseline() - decoration.offset.unwrap_or(default_offset)) as f64;
-					let x = glyph_run.offset() as f64;
-					self.scene.set_paint(peniko::Color::from(decoration.brush));
-					self.scene
-						.fill_rect(&kurbo::Rect::new(x, y, x + glyph_run.advance() as f64, y + size));
-				}
-			}
-		}
-		self.dirty = true;
-		text.size()
+	/// Draw `scene` (see the [type docs](Canvas)).
+	pub fn render(&mut self, scene: &Scene) -> Result<()> {
+		self.submit_then(Some(scene), |_| {})
 	}
 
-	/// Lay out and draw `text` in one go. Convenient, but it re-shapes the
-	/// text every call; keep a [`TextLayout`] for text drawn every frame.
-	/// Returns the text's size, like [`Canvas::draw_text`].
-	pub fn text(&mut self, text: &str, style: &TextStyle, transform: Affine) -> Dimensions<f64> {
-		let layout = TextLayout::new(self.texture.gpu().fonts(), text, style);
-		self.draw_text(&layout, transform)
-	}
-
-	/// Clip everything drawn until the matching [`Canvas::pop`] to `shape`.
-	pub fn push_clip(&mut self, shape: &impl Shape, transform: Affine) {
-		self.scene.set_transform(transform.0);
-		self.scene.push_clip_layer(&shape.to_path(TOLERANCE));
-		self.dirty = true;
-	}
-
-	/// Draw everything until the matching [`Canvas::pop`] at `opacity`, as one group.
-	pub fn push_opacity(&mut self, opacity: f32) {
-		self.scene.push_opacity_layer(opacity);
-		self.dirty = true;
-	}
-
-	/// End the most recent `push_*` layer.
-	pub fn pop(&mut self) {
-		self.scene.pop_layer();
-	}
-
-	/// Render pending drawing into the texture. Does nothing if nothing changed.
-	pub fn flush(&mut self) -> Result<()> {
-		if !self.dirty {
-			return Ok(());
-		}
-		self.flush_then(|_| {})
-	}
-
-	/// Flush, recording `then` into the same command buffer after the
-	/// canvas render, so both go to the GPU in one submit. `then` is
-	/// submitted even if nothing was pending.
+	/// Render `scene` (if any), then record `then` into the same command
+	/// buffer, so both go to the GPU in one submit.
 	/// For purple-app's windows; not public API.
 	#[doc(hidden)]
-	pub fn flush_then(&mut self, then: impl FnOnce(&mut wgpu::CommandEncoder)) -> Result<()> {
+	pub fn render_then(&mut self, scene: Option<&Scene>, then: impl FnOnce(&mut wgpu::CommandEncoder)) -> Result<()> {
+		self.submit_then(scene, then)
+	}
+
+	fn submit_then(
+		&mut self,
+		scene: Option<&Scene>,
+		then: impl FnOnce(&mut wgpu::CommandEncoder),
+	) -> Result<()> {
 		let gpu = self.texture.gpu();
 		let mut encoder = gpu.device().create_command_encoder(&wgpu::CommandEncoderDescriptor {
 			label: Some("purple canvas"),
 		});
-		if !self.dirty {
+		let Some(scene) = scene else {
 			then(&mut encoder);
 			gpu.submit([encoder.finish()]);
 			return Ok(());
-		}
+		};
 		let mut options = RenderOptions::default();
-		options.target_init = match self.clear {
+		options.target_init = match self.background {
 			Some(color) => TargetInit::Clear(ClearSettings::Viewport { color: color.into() }),
 			None => TargetInit::SrcOver,
 		};
-		{
-			let mut core = self.lock_core();
+		let result = {
+			let mut core = lock(&self.core);
 			let core = &mut *core;
+			crate::render::encode(scene, &mut self.encoding, &mut core.resources, self.view.0);
 			let bindings = gpu.read_bindings();
-			core.renderer.render(
-				&self.scene,
+			let result = core.renderer.render(
+				&self.encoding,
 				&mut core.resources,
 				&mut encoder,
 				RenderTarget {
@@ -313,29 +218,27 @@ impl Canvas {
 				},
 				&bindings,
 				options,
-			)?;
+			);
 			drop(bindings);
 			then(&mut encoder);
 			// vello requires the encoder be submitted before the next render.
 			gpu.submit([encoder.finish()]);
-		}
-		// Only now (lock released) may dependency textures be dropped.
-		self.deps.clear();
-		self.scene.reset();
-		self.clear = None;
-		self.dirty = false;
-		Ok(())
+			result
+		};
+		self.encoding.reset();
+		self.draws += 1;
+		result.map_err(Into::into)
 	}
 
 	/// Run `effect` over this canvas in place: it reads the current
-	/// contents and replaces them. Pending drawing is flushed first.
+	/// pixels and replaces them.
 	///
 	/// `params` fills the effect's `@group(1) @binding(0)` uniform (padded
 	/// to 16 bytes): a `#[derive(ShaderParams)]` struct (laid out for you, see
 	/// [`ShaderParams`](crate::shader::ShaderParams)), raw bytes laid out by
 	/// WGSL's uniform rules, or `&[]` if the effect has none.
 	pub fn apply_effect<P: EffectParams + ?Sized>(&mut self, effect: &Effect, params: &P) -> Result<()> {
-		self.flush()?;
+		self.draws += 1;
 		let size = self.size();
 		let extent = self.texture.extent();
 		if self.scratch.as_ref().is_none_or(|s| s.extent() != extent) {
@@ -361,8 +264,7 @@ impl Canvas {
 	}
 
 	/// Run `effect` reading `source` (any size; `uv` spans it) and replace
-	/// this canvas's contents with the result. Pending drawing is flushed
-	/// first. If `source` belongs to another canvas, flush that canvas first.
+	/// this canvas's pixels with the result.
 	pub fn draw_effect<P: EffectParams + ?Sized>(
 		&mut self,
 		effect: &Effect,
@@ -372,7 +274,7 @@ impl Canvas {
 		if source.id() == self.texture.id() {
 			return self.apply_effect(effect, params);
 		}
-		self.flush()?;
+		self.draws += 1;
 		let gpu = self.texture.gpu();
 		let mut encoder = gpu.device().create_command_encoder(&wgpu::CommandEncoderDescriptor {
 			label: Some("purple effect"),
@@ -383,9 +285,9 @@ impl Canvas {
 	}
 
 	/// Record your own wgpu commands into this canvas's texture, in order
-	/// with the rest of its drawing (pending drawing is flushed first).
+	/// after everything drawn so far.
 	pub fn custom_pass(&mut self, f: impl FnOnce(&mut CustomPass)) -> Result<()> {
-		self.flush()?;
+		self.draws += 1;
 		let gpu = self.texture.gpu().clone();
 		let mut encoder = gpu.device().create_command_encoder(&wgpu::CommandEncoderDescriptor {
 			label: Some("purple custom pass"),
@@ -400,26 +302,14 @@ impl Canvas {
 		Ok(())
 	}
 
-	/// Flush, then copy the pixels back to the CPU. Slow; for screenshots and tests.
-	pub async fn read_pixels(&mut self) -> Result<super::PixelBuffer> {
-		self.flush()?;
+	/// Copy the pixels back to the CPU. Slow; for screenshots and tests.
+	pub async fn read_pixels(&self) -> Result<super::PixelBuffer> {
 		self.texture.read_pixels().await
 	}
+}
 
-	/// The underlying vello scene, for drawing purple doesn't wrap yet.
-	/// Call [`Canvas::mark_dirty`] if you draw through it.
-	pub fn scene_mut(&mut self) -> &mut Scene {
-		&mut self.scene
-	}
-
-	pub fn mark_dirty(&mut self) {
-		self.dirty = true;
-	}
-
-	fn prepare(&mut self, paint: vello_gpu::PaintType, transform: Affine) {
-		self.scene.set_transform(transform.0);
-		self.scene.reset_paint_transform();
-		self.scene.set_paint(paint);
-		self.dirty = true;
-	}
+fn lock(core: &SharedCore) -> MutexGuard<'_, CoreState> {
+	// A panic while rendering leaves nothing half-written that later
+	// renders depend on, so poisoning is ignored.
+	core.lock().unwrap_or_else(|e| e.into_inner())
 }

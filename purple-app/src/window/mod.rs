@@ -13,16 +13,20 @@
 //!         // Window variables: values the window owns, shared by its listeners.
 //!         let clicks = w.var(0u32);
 //!
-//!         w.on.mouse_down += move |ctx, _button| ctx[clicks] += 1;
+//!         // What the window shows: nodes in its scene, changed by listeners.
+//!         let style = TextStyle::new(24.0, Color::WHITE);
+//!         let label = w.scene.add(w.scene.root(), Text::new(w.gpu().fonts(), "0 clicks", &style));
+//!         w.canvas.set_background(Color::BLACK);
+//!
+//!         w.on.mouse_down += move |ctx, _button| {
+//!             ctx[clicks] += 1;
+//!             let text = format!("{} clicks", ctx[clicks]);
+//!             ctx.scene[label].layout = TextLayout::new(ctx.gpu().fonts(), &text, &style);
+//!         };
 //!         w.on.key_down += |ctx, key| {
 //!             if key.key == Key::Escape {
 //!                 ctx.close();
 //!             }
-//!         };
-//!         w.on.frame += move |ctx| {
-//!             let label = format!("{} clicks", ctx[clicks]);
-//!             ctx.canvas.clear(Color::BLACK);
-//!             ctx.canvas.text(&label, &TextStyle::new(24.0, Color::WHITE), Affine::IDENTITY);
 //!         };
 //!     })?;
 //!     Ok(())
@@ -37,9 +41,14 @@
 //! - **Window variables** ([`Var`]): `w.var(value)` returns a `Copy` handle; read
 //!   and write it with `ctx[var]`. [`macro@crate::window`] turns plain `let mut`
 //!   locals into these for you.
-//! - **The context** ([`WindowContext`]): `ctx.canvas`, `ctx.input`, `ctx.vars` and
-//!   `ctx.on` are fields, so they can be used together; `ctx.window()` changes the
-//!   window ([`WindowRef`]), `ctx.app()` reaches the app ([`AppContext`]).
+//! - **Drawing** ([`Scene`]): every window has a scene, `w.scene` / `ctx.scene`.
+//!   After the `frame` listeners run, the window renders it into its canvas
+//!   (`ctx.canvas`, the backbuffer) and shows it; when the scene hasn't changed,
+//!   the last render is shown again. A `frame` listener can also render or run
+//!   effects on `ctx.canvas` itself, and the window then shows the canvas as is.
+//! - **The context** ([`WindowContext`]): `ctx.scene`, `ctx.canvas`, `ctx.input`,
+//!   `ctx.vars` and `ctx.on` are fields, so they can be used together; `ctx.window()`
+//!   changes the window ([`WindowRef`]), `ctx.app()` reaches the app ([`AppContext`]).
 //! - **Between windows:** [`Shared`](crate::Shared) for data several windows read and write;
 //!   typed messages (`app.window(id).send(value)`, received with
 //!   `w.on.message::<T>()`) for notifications.
@@ -69,6 +78,7 @@ use crate::canvas::Canvas;
 use crate::events::WindowEvents;
 use crate::gpu::Gpu;
 use crate::math::Dimensions;
+use crate::scene::Scene;
 use crate::window::state::WindowState;
 use crate::{AppContext, Input, MaybeSend, Redraw, Result, Var, Vars};
 
@@ -156,7 +166,7 @@ impl WindowRef<'_> {
 	}
 }
 
-/// What a window's initializer gets: create vars, add listeners.
+/// What a window's initializer gets: create vars, add listeners, build the scene.
 ///
 /// ```ignore
 /// app.create_window(config, |w| {
@@ -165,6 +175,11 @@ impl WindowRef<'_> {
 /// })?;
 /// ```
 pub struct WindowSetup<'a> {
+	/// What the window shows (see [`WindowContext::scene`]).
+	pub scene: &'a mut Scene,
+	/// The window's backbuffer (see [`WindowContext::canvas`]), e.g. to set
+	/// its background or view.
+	pub canvas: &'a mut Canvas,
 	/// The window's events.
 	pub on: &'a mut WindowEvents,
 	/// The window's variables (also created with [`var`](Self::var)).
@@ -172,7 +187,6 @@ pub struct WindowSetup<'a> {
 	pub(crate) app: AppContext<'a>,
 	pub(crate) id: WindowId,
 	pub(crate) window: &'a Window,
-	pub(crate) size: Dimensions<u32>,
 }
 
 impl<'a> WindowSetup<'a> {
@@ -188,7 +202,7 @@ impl<'a> WindowSetup<'a> {
 
 	/// Inner size in physical pixels (the canvas size).
 	pub fn size(&self) -> Dimensions<u32> {
-		self.size
+		self.canvas.size()
 	}
 
 	/// Physical pixels per logical pixel.
@@ -220,10 +234,15 @@ pub(crate) struct CallbackFlags {
 
 /// Everything a window's listeners can reach during a callback.
 ///
-/// The canvas, input, vars and events are fields, so they can be used
-/// together: `for p in &ctx.vars[points] { ctx.canvas.fill(…) }`.
+/// The scene, canvas, input, vars and events are fields, so they can be
+/// used together: `for p in &ctx.vars[points] { ctx.scene.add(…) }`.
 pub struct WindowContext<'a> {
-	/// This window's backbuffer, the same size as the window in physical pixels.
+	/// What the window shows. After the `frame` listeners, the window renders
+	/// it into [`canvas`](Self::canvas) (if it changed) and shows that.
+	pub scene: &'a mut Scene,
+	/// This window's backbuffer, the same size as the window in physical
+	/// pixels. A `frame` listener that renders into it or runs effects on
+	/// it replaces the scene's render for that frame.
 	pub canvas: &'a mut Canvas,
 	/// This window's input, collected since the last frame.
 	pub input: &'a Input,

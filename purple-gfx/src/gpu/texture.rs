@@ -21,6 +21,15 @@ pub struct Texture {
 	size: Dimensions<u32>,
 }
 
+impl std::fmt::Debug for Texture {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.debug_struct("Texture")
+			.field("id", &self.inner.id)
+			.field("size", &self.size)
+			.finish()
+	}
+}
+
 struct TextureInner {
 	gpu: Gpu,
 	id: TextureId,
@@ -32,7 +41,7 @@ struct TextureInner {
 
 impl Drop for TextureInner {
 	fn drop(&mut self) {
-		// Never drop a Texture while rendering (see Canvas::flush): that
+		// Never drop a Texture while rendering (see Canvas::render): that
 		// holds the bindings read lock.
 		self.gpu.write_bindings().remove(self.id);
 	}

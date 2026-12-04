@@ -44,23 +44,23 @@ pub fn start(app: &AppContext) -> purple::Result<()> {
 	// right here, and the page shows just the first.
 	let second = app.create_window(WindowConfig::new().with_canvas_id("second").with_size(240, 240), |w| {
 		let frames = w.var(0u64);
+		w.canvas.set_background(Color::rgb(28, 20, 44));
+		let arc = w.scene.add(
+			w.scene.root(),
+			Path::fill(&circle_segment(120.0, 110.0, 80.0, 45.0, 0.0, 4.2), Color::rgb(255, 170, 60)),
+		);
+		let style = TextStyle::new(16.0, Color::WHITE)
+			.with_max_width(240.0)
+			.with_align(Alignment::Center);
+		w.scene.add(
+			w.scene.root(),
+			Text::new(w.gpu().fonts(), "second canvas", &style).with_transform(Affine::IDENTITY.translate(0, 205)),
+		);
 		w.on.frame += move |ctx| {
 			ctx[frames] += 1;
 			let spin = ctx[frames] as f64 * 0.04;
-			let c = &mut ctx.canvas;
-			c.clear(Color::rgb(28, 20, 44));
-			c.fill(
-				&circle_segment(120.0, 110.0, 80.0, 45.0, spin, 4.2),
-				Color::rgb(255, 170, 60),
-				Affine::IDENTITY,
-			);
-			c.text(
-				"second canvas",
-				&TextStyle::new(16.0, Color::WHITE)
-					.with_max_width(240.0)
-					.with_align(Alignment::Center),
-				Affine::IDENTITY.translate(0, 205),
-			);
+			let segment = circle_segment(120.0, 110.0, 80.0, 45.0, spin, 4.2);
+			ctx.scene[arc].set_shape(&segment);
 		};
 	});
 	if let Err(e) = second {
@@ -90,6 +90,8 @@ fn demo(w: &mut WindowSetup, backend: &'static str) {
 		}
 	};
 
+	let layer = w.scene.immediate(w.scene.root());
+	w.canvas.set_background(Color::rgb(24, 16, 38));
 	w.on.frame += move |ctx| {
 		let dt = ctx.delta().min(0.1);
 		ctx[time] += dt;
@@ -134,30 +136,25 @@ fn demo(w: &mut WindowSetup, backend: &'static str) {
 			ctx[clicks]
 		);
 		let b = ctx[ball];
-		let canvas = &mut ctx.canvas;
 		let id = Affine::IDENTITY;
-		canvas.clear(Color::rgb(24, 16, 38));
-		canvas.fill(
+		// An immediate layer: it all moves or follows the size.
+		let mut g = ctx.scene.draw(layer);
+		g.fill(
 			&rounded_rect(16.0, 16.0, size.width - 32.0, 96.0, 14.0),
 			Color::rgb(80, 44, 140),
-			id,
 		);
-		canvas.text(
+		g.text(
 			"purple in the browser",
 			&TextStyle::new(30.0, Color::WHITE).bold(),
 			id.translate(34, 28),
 		);
-		canvas.text(
-			&status,
-			&TextStyle::new(15.0, Color::rgb(225, 210, 250)),
-			id.translate(36, 74),
-		);
-		canvas.draw_texture_with(
+		g.text(&status, &TextStyle::new(15.0, Color::rgb(225, 210, 250)), id.translate(36, 74));
+		g.image_with(
 			&texture,
 			id.translate(size.width - 176.0, size.height - 176.0).scale(2.5),
 			ImageOptions::pixelated(),
 		);
-		canvas.stroke(
+		g.stroke(
 			&cubic(
 				(20.0, size.height - 30.0),
 				(200.0, 120.0),
@@ -166,10 +163,13 @@ fn demo(w: &mut WindowSetup, backend: &'static str) {
 			),
 			Color::rgb(230, 200, 255),
 			&Stroke::new(3.0),
-			id,
 		);
-		canvas.fill(&circle(b.x, b.y, 30.0), Color::rgb(255, 80, 140), id);
+		g.fill(&circle(b.x, b.y, 30.0), Color::rgb(255, 80, 140));
+		drop(g);
 		if ctx.vars[grey] {
+			// Effects run on pixels: render first, then the window shows the
+			// canvas as the effect left it.
+			ctx.canvas.render(ctx.scene).unwrap();
 			ctx.canvas.apply_effect(&greyscale, &[]).unwrap();
 		}
 	};

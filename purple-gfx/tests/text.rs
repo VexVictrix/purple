@@ -7,7 +7,14 @@ fn gpu() -> Gpu {
 	Gpu::new_blocking().expect("these tests need a GPU adapter")
 }
 
-fn read(canvas: &mut Canvas) -> PixelBuffer {
+/// Render `text` nodes on white and read the pixels back.
+fn draw(canvas: &mut Canvas, texts: impl IntoIterator<Item = Text>) -> PixelBuffer {
+	let mut scene = Scene::new();
+	for text in texts {
+		scene.add(scene.root(), text);
+	}
+	canvas.set_background(Color::WHITE);
+	canvas.render(&scene).unwrap();
 	pollster::block_on(canvas.read_pixels()).unwrap()
 }
 
@@ -61,10 +68,11 @@ fn max_width_wraps_lines() {
 fn text_renders_where_the_layout_says() {
 	let gpu = gpu();
 	let mut canvas = gpu.create_canvas(300, 80).unwrap();
-	canvas.clear(Color::WHITE);
 	let layout = TextLayout::new(gpu.fonts(), "Hello", &TextStyle::new(48.0, Color::BLACK));
-	canvas.draw_text(&layout, Affine::IDENTITY.translate(10, 10));
-	let px = read(&mut canvas);
+	let px = draw(
+		&mut canvas,
+		[Text::from_layout(layout.clone()).with_transform(Affine::IDENTITY.translate(10, 10))],
+	);
 	let right = 10 + layout.width().ceil() as u32 + 2;
 	let bottom = 10 + layout.height().ceil() as u32;
 	assert!(
@@ -79,9 +87,10 @@ fn text_renders_where_the_layout_says() {
 fn text_uses_its_color() {
 	let gpu = gpu();
 	let mut canvas = gpu.create_canvas(120, 60).unwrap();
-	canvas.clear(Color::WHITE);
-	canvas.text("Red", &TextStyle::new(40.0, Color::RED).bold(), Affine::IDENTITY);
-	let px = read(&mut canvas);
+	let px = draw(
+		&mut canvas,
+		[Text::new(gpu.fonts(), "Red", &TextStyle::new(40.0, Color::RED).bold())],
+	);
 	let mut saw_red = false;
 	for y in 0..60 {
 		for x in 0..120 {
@@ -96,17 +105,15 @@ fn text_uses_its_color() {
 #[test]
 fn underline_adds_ink_below_the_baseline() {
 	let gpu = gpu();
-	let draw = |style: TextStyle| {
+	let ink_below = |style: TextStyle| {
 		let mut canvas = gpu.create_canvas(200, 60).unwrap();
-		canvas.clear(Color::WHITE);
 		let layout = TextLayout::new(gpu.fonts(), "aaaa", &style);
 		let baseline = layout.first_baseline().ceil() as u32;
-		canvas.draw_text(&layout, Affine::IDENTITY);
-		let px = read(&mut canvas);
+		let px = draw(&mut canvas, [Text::from_layout(layout)]);
 		ink(&px, 0, baseline + 1, 200, 60)
 	};
-	let plain = draw(TextStyle::new(32.0, Color::BLACK));
-	let underlined = draw(TextStyle::new(32.0, Color::BLACK).underlined());
+	let plain = ink_below(TextStyle::new(32.0, Color::BLACK));
+	let underlined = ink_below(TextStyle::new(32.0, Color::BLACK).underlined());
 	assert!(underlined > plain + 40, "plain {plain}, underlined {underlined}");
 }
 
@@ -119,12 +126,10 @@ fn loading_garbage_fails() {
 fn center_alignment_centres_within_max_width() {
 	let gpu = gpu();
 	let mut canvas = gpu.create_canvas(300, 40).unwrap();
-	canvas.clear(Color::WHITE);
 	let style = TextStyle::new(24.0, Color::BLACK)
 		.with_max_width(300.0)
 		.with_align(Alignment::Center);
-	canvas.text("mid", &style, Affine::IDENTITY);
-	let px = read(&mut canvas);
+	let px = draw(&mut canvas, [Text::new(gpu.fonts(), "mid", &style)]);
 	assert_eq!(ink(&px, 0, 0, 100, 40), 0, "left third empty");
 	assert_eq!(ink(&px, 200, 0, 300, 40), 0, "right third empty");
 	assert!(ink(&px, 100, 0, 200, 40) > 50, "text in the middle");
@@ -133,27 +138,20 @@ fn center_alignment_centres_within_max_width() {
 #[test]
 fn bold_draws_heavier_than_regular() {
 	let gpu = gpu();
-	let draw = |style: TextStyle| {
+	let total_ink = |style: TextStyle| {
 		let mut canvas = gpu.create_canvas(200, 50).unwrap();
-		canvas.clear(Color::WHITE);
-		canvas.text("Heavy", &style, Affine::IDENTITY);
-		ink(&read(&mut canvas), 0, 0, 200, 50)
+		ink(&draw(&mut canvas, [Text::new(gpu.fonts(), "Heavy", &style)]), 0, 0, 200, 50)
 	};
-	let regular = draw(TextStyle::new(32.0, Color::BLACK));
-	let bold = draw(TextStyle::new(32.0, Color::BLACK).bold());
+	let regular = total_ink(TextStyle::new(32.0, Color::BLACK));
+	let bold = total_ink(TextStyle::new(32.0, Color::BLACK).bold());
 	assert!(bold as f64 > regular as f64 * 1.15, "regular {regular}, bold {bold}");
 }
 
 #[test]
-fn drawing_text_returns_its_size() {
+fn wrapped_text_size() {
 	let gpu = gpu();
-	let mut canvas = gpu.create_canvas(200, 100).unwrap();
 	let style = TextStyle::new(24.0, Color::BLACK).with_max_width(120.0);
-	let text = "wraps onto more than one line";
-	let layout = TextLayout::new(gpu.fonts(), text, &style);
-	assert_eq!(canvas.draw_text(&layout, Affine::IDENTITY), layout.size());
-	let size = canvas.text(text, &style, Affine::IDENTITY.translate(5, 5));
-	assert_eq!(size, layout.size());
+	let size = TextLayout::new(gpu.fonts(), "wraps onto more than one line", &style).size();
 	assert!(size.width <= 120.5 && size.height > 24.0 * 1.2 * 1.5, "{size:?}");
 }
 

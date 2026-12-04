@@ -7,7 +7,9 @@
 //! - **Macros** (the `macros` feature, on by default): [`macro@application`],
 //!   [`macro@main`], [`macro@window`] and [`derive@ShaderParams`].
 //!
-//! All sizes and coordinates are physical pixels. Depending on it as
+//! Windows draw [scenes](scene): each has one (`w.scene`, `ctx.scene`) that
+//! is rendered whenever it changes. All sizes and coordinates are physical
+//! pixels. Depending on it as
 //! `purple = { package = "purple-app", … }` works too: the macros find the
 //! crate under whatever name it has.
 //!
@@ -22,14 +24,15 @@
 //! #[purple_app::application(window_conf)]
 //! fn hello(w: &mut WindowSetup) {
 //!     let mut clicks = 0;
-//!     w.on.mouse_down += |ctx, _button| clicks += 1;
-//!     w.on.frame += |ctx| {
-//!         ctx.canvas.clear(Color::rgb(24, 16, 36));
-//!         ctx.canvas.text(
-//!             &format!("{clicks} clicks"),
-//!             &TextStyle::new(32.0, Color::WHITE),
-//!             Affine::IDENTITY.translate(24, 24),
-//!         );
+//!     let style = TextStyle::new(32.0, Color::WHITE);
+//!     let label = w.scene.add(
+//!         w.scene.root(),
+//!         Text::new(w.gpu().fonts(), "0 clicks", &style).with_transform(Affine::IDENTITY.translate(24, 24)),
+//!     );
+//!     w.canvas.set_background(Color::rgb(24, 16, 36));
+//!     w.on.mouse_down += |ctx, _button| {
+//!         clicks += 1;
+//!         ctx.scene[label].layout = TextLayout::new(ctx.gpu().fonts(), &format!("{clicks} clicks"), &style);
 //!     };
 //! }
 //! ```

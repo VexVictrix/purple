@@ -67,6 +67,8 @@ fn shapes(w: &mut WindowSetup, links: Links) {
 		_ => {}
 	};
 
+	let layer = w.scene.immediate(w.scene.root());
+	w.canvas.set_background(Color::rgb(24, 16, 36));
 	w.on.frame += move |ctx| {
 		exit_after_frames(ctx, frames);
 		let size = ctx.size().to_f64();
@@ -97,15 +99,11 @@ fn shapes(w: &mut WindowSetup, links: Links) {
 		let fps = format!("{:.0} fps · {}x{}", ctx.fps(), ctx.size().width, ctx.size().height);
 		let spin = ctx[frames] as f64 * 0.03;
 		let ball = ctx[pos];
-		let canvas = &mut ctx.canvas;
 		let id = Affine::IDENTITY;
-		canvas.clear(Color::rgb(24, 16, 36));
-		canvas.fill(
-			&rounded_rect(20.0, 20.0, 160.0, 90.0, 16.0),
-			Color::rgb(120, 60, 200),
-			id,
-		);
-		canvas.stroke(
+		// An immediate layer: it all moves or follows the size.
+		let mut g = ctx.scene.draw(layer);
+		g.fill(&rounded_rect(20.0, 20.0, 160.0, 90.0, 16.0), Color::rgb(120, 60, 200));
+		g.stroke(
 			&cubic(
 				(20.0, size.height - 20.0),
 				(200.0, size.height - 200.0),
@@ -114,21 +112,15 @@ fn shapes(w: &mut WindowSetup, links: Links) {
 			),
 			Color::rgb(230, 200, 255),
 			&Stroke::new(4.0),
-			id,
 		);
-		canvas.fill(
+		g.fill(
 			&circle_segment(size.width - 90.0, 80.0, 50.0, 25.0, spin, std::f64::consts::PI * 1.5),
 			Color::rgb(255, 170, 60),
-			id,
 		);
-		canvas.fill(&circle(ball.x, ball.y, radius), Color::rgb(255, 80, 140), id);
-		canvas.draw_text(&title, id.translate(36, 30));
-		// Changes every frame, so the one-shot `text` call is fine here.
-		canvas.text(
-			&fps,
-			&TextStyle::new(14.0, Color::rgb(220, 205, 245)),
-			id.translate(36, 76),
-		);
+		g.fill(&circle(ball.x, ball.y, radius), Color::rgb(255, 80, 140));
+		g.draw_text(&title, id.translate(36, 30));
+		// Changes every frame; text the layer drew last build is reused.
+		g.text(&fps, &TextStyle::new(14.0, Color::rgb(220, 205, 245)), id.translate(36, 76));
 	};
 }
 
@@ -137,6 +129,14 @@ fn shapes(w: &mut WindowSetup, links: Links) {
 fn pixels(w: &mut WindowSetup, bounces: Shared<u32>) {
 	let mut buffer = PixelBuffer::new(128, 128);
 	let texture = w.gpu().create_texture(128, 128).unwrap();
+	let image = w
+		.scene
+		.add(w.scene.root(), Image::new(&texture).with_options(ImageOptions::pixelated()));
+	let label_style = TextStyle::new(20.0, Color::WHITE).bold();
+	let label = w.scene.add(
+		w.scene.root(),
+		Text::new(w.gpu().fonts(), "", &label_style).with_transform(Affine::IDENTITY.translate(16, 12)),
+	);
 	let time = w.var(0.0f64);
 	let frames = w.var(0u64);
 	let flash = w.var(0.0f64);
@@ -178,18 +178,13 @@ fn pixels(w: &mut WindowSetup, bounces: Shared<u32>) {
 		let offset_x = (size.width - 128.0 * scale) / 2.0;
 		let offset_y = (size.height - 128.0 * scale) / 2.0;
 		let flash = (ctx[flash] * 2.0 * 255.0) as u8;
-		ctx.canvas.clear(Color::rgb(flash, flash, flash));
-		ctx.canvas.draw_texture_with(
-			&texture,
-			Affine::IDENTITY.translate(offset_x, offset_y).scale(scale),
-			ImageOptions::pixelated(),
-		);
-		let label = format!("{} bounces", bounces.get());
-		ctx.canvas.text(
-			&label,
-			&TextStyle::new(20.0, Color::WHITE).bold(),
-			Affine::IDENTITY.translate(16, 12),
-		);
+		ctx.canvas.set_background(Color::rgb(flash, flash, flash));
+		ctx.scene[image].transform = Affine::IDENTITY.translate(offset_x, offset_y).scale(scale);
+		// The texture's pixels changed, which the scene can't see: mark the
+		// image changed so the window renders again.
+		let _ = &mut ctx.scene[image];
+		let text = format!("{} bounces", bounces.get());
+		ctx.scene[label].layout = TextLayout::new(ctx.gpu().fonts(), &text, &label_style);
 	};
 }
 

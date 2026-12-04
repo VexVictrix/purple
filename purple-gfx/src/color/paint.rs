@@ -7,7 +7,9 @@ use crate::color::Color;
 #[derive(Clone, Debug)]
 pub enum Paint {
 	Solid(Color),
-	Gradient(Gradient),
+	/// Boxed: gradients are big and rare, and every scene node pays for
+	/// the largest variant.
+	Gradient(Box<Gradient>),
 }
 
 impl From<Color> for Paint {
@@ -30,7 +32,7 @@ impl From<[u8; 3]> for Paint {
 
 impl From<Gradient> for Paint {
 	fn from(gradient: Gradient) -> Self {
-		Self::Gradient(gradient)
+		Self::Gradient(Box::new(gradient))
 	}
 }
 
@@ -38,7 +40,7 @@ impl From<Paint> for PaintType {
 	fn from(paint: Paint) -> Self {
 		match paint {
 			Paint::Solid(color) => peniko::Color::from(color).into(),
-			Paint::Gradient(gradient) => gradient.into(),
+			Paint::Gradient(gradient) => (*gradient).into(),
 		}
 	}
 }

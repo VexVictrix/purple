@@ -109,7 +109,7 @@ fn open_all(app: &AppContext, results: Shared<Results>, failed: Shared<bool>) ->
 	app.create_window(small("smoke: 20 fps").with_redraw(Redraw::TargetFps(20.0)), move |w| {
 		w.on.frame += move |ctx| {
 			r.with(|r| r.target_fps_frames += 1);
-			ctx.canvas.clear(Color::BLACK);
+			ctx.canvas.set_background(Color::BLACK);
 		};
 	})?;
 
@@ -117,7 +117,7 @@ fn open_all(app: &AppContext, results: Shared<Results>, failed: Shared<bool>) ->
 	app.create_window(small("smoke: on demand").with_redraw(Redraw::OnDemand), move |w| {
 		w.on.frame += move |ctx| {
 			r.with(|r| r.on_demand_frames += 1);
-			ctx.canvas.clear(Color::BLACK);
+			ctx.canvas.set_background(Color::BLACK);
 		};
 	})?;
 
@@ -153,7 +153,7 @@ fn resize_window(w: &mut WindowSetup, results: Shared<Results>) {
 		let width = 400.0 + 200.0 * (t * 1.3).sin();
 		let height = 300.0 + 150.0 * (t * 1.9).cos();
 		ctx.window().set_size(width as u32, height as u32);
-		ctx.canvas.clear(Color::rgb(24, 16, 36));
+		ctx.canvas.set_background(Color::rgb(24, 16, 36));
 	};
 }
 
@@ -176,14 +176,14 @@ fn conductor(w: &mut WindowSetup, windows: Handles, results: Shared<Results>, fa
 
 	w.on.frame += move |ctx| {
 		frames += 1;
-		ctx.canvas.clear(Color::BLACK);
+		ctx.canvas.set_background(Color::BLACK);
 		if frames == 3 {
 			// Open a window from inside a listener.
 			let r = results.clone();
 			let id = ctx.create_window(small("smoke: opened from a listener"), move |w| {
 				w.on.frame += move |ctx| {
 					r.with(|r| r.opened_frames += 1);
-					ctx.canvas.clear(Color::BLACK);
+					ctx.canvas.set_background(Color::BLACK);
 				};
 			});
 			results.with(|r| r.opened_from_listener = id.is_ok());

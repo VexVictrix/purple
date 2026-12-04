@@ -15,8 +15,7 @@ fn read(canvas: &mut Canvas) -> PixelBuffer {
 fn shrinking_reuses_the_texture_and_clears_it() {
 	let gpu = gpu();
 	let mut canvas = gpu.create_canvas(256, 256).unwrap();
-	canvas.clear(Color::RED);
-	canvas.flush().unwrap();
+	canvas.clear(Color::RED).unwrap();
 	let id = canvas.texture().id();
 	canvas.resize(200, 150).unwrap();
 	assert_eq!(canvas.texture().id(), id, "no new texture");
@@ -50,13 +49,17 @@ fn drawing_a_partial_canvas_samples_only_its_part() {
 	let gpu = gpu();
 	let mut source = gpu.create_canvas(256, 256).unwrap();
 	source.resize(100, 50).unwrap();
-	source.clear(Color::BLUE);
-	source.flush().unwrap();
+	source.clear(Color::BLUE).unwrap();
 	let mut target = gpu.create_canvas(256, 256).unwrap();
-	target.clear(Color::BLACK);
 	// Scaled up with smooth sampling: the edges must clamp to the canvas's
 	// own last pixels, not blend in the unused rest of its texture.
-	target.draw_texture_with(source.texture(), Affine::IDENTITY.scale(2.0), ImageOptions::default());
+	let mut scene = Scene::new();
+	scene.add(
+		scene.root(),
+		Image::new(source.texture()).with_transform(Affine::IDENTITY.scale(2.0)),
+	);
+	target.set_background(Color::BLACK);
+	target.render(&scene).unwrap();
 	let px = read(&mut target);
 	assert_eq!(px.pixel(199, 99), Some([0, 0, 255, 255]));
 	assert_eq!(px.pixel(210, 110), Some([0, 0, 0, 255]), "outside: untouched");
@@ -85,7 +88,7 @@ fn effects_span_only_the_part_in_use() {
 		"fn effect(uv: vec2f, pixel: vec2f) -> vec4f { return source_sample(uv); }",
 	)
 	.unwrap();
-	canvas.clear(Color::GREEN);
+	canvas.clear(Color::GREEN).unwrap();
 	canvas.apply_effect(&copy, &[]).unwrap();
 	assert_eq!(read(&mut canvas).pixel(199, 50), Some([0, 255, 0, 255]));
 }

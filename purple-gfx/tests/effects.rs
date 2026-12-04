@@ -27,7 +27,7 @@ fn invert_in_place() {
 	let gpu = gpu();
 	let invert = Effect::new(&gpu, INVERT).unwrap();
 	let mut canvas = gpu.create_canvas(16, 16).unwrap();
-	canvas.clear(Color::RED);
+	canvas.clear(Color::RED).unwrap();
 	canvas.apply_effect(&invert, &[]).unwrap();
 	assert_eq!(read(&mut canvas).pixel(8, 8), Some([0, 255, 255, 255]));
 }
@@ -37,10 +37,16 @@ fn effects_keep_drawing_order() {
 	let gpu = gpu();
 	let invert = Effect::new(&gpu, INVERT).unwrap();
 	let mut canvas = gpu.create_canvas(32, 16).unwrap();
-	canvas.clear(Color::BLACK);
-	canvas.fill(&rect(0.0, 0.0, 16.0, 16.0), Color::RED, Affine::IDENTITY);
+	let mut scene = Scene::new();
+	scene.add(scene.root(), Path::fill(&rect(0.0, 0.0, 16.0, 16.0), Color::RED));
+	canvas.set_background(Color::BLACK);
+	canvas.render(&scene).unwrap();
 	canvas.apply_effect(&invert, &[]).unwrap(); // red -> cyan, black -> white
-	canvas.fill(&rect(16.0, 0.0, 16.0, 16.0), Color::BLUE, Affine::IDENTITY); // after: untouched
+	// Drawn over the result: untouched by the effect.
+	let mut after = Scene::new();
+	after.add(after.root(), Path::fill(&rect(16.0, 0.0, 16.0, 16.0), Color::BLUE));
+	canvas.set_background(None);
+	canvas.render(&after).unwrap();
 	let px = read(&mut canvas);
 	assert_eq!(px.pixel(8, 8), Some([0, 255, 255, 255]));
 	assert_eq!(px.pixel(24, 8), Some([0, 0, 255, 255]));
@@ -119,7 +125,7 @@ fn draw_effect_scales_a_smaller_source() {
 fn custom_pass_writes_the_canvas() {
 	let gpu = gpu();
 	let mut canvas = gpu.create_canvas(16, 16).unwrap();
-	canvas.clear(Color::RED);
+	canvas.clear(Color::RED).unwrap();
 	canvas
 		.custom_pass(|pass| {
 			let _ = pass.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -164,7 +170,7 @@ fn wesl_effects_import_purples_api() {
 		.to_string();
 	let invert = Effect::new(&gpu, &wgsl).unwrap_or_else(|e| panic!("{e}"));
 	let mut canvas = gpu.create_canvas(8, 8).unwrap();
-	canvas.clear(Color::RED);
+	canvas.clear(Color::RED).unwrap();
 	canvas.apply_effect(&invert, &[]).unwrap();
 	assert_eq!(read(&mut canvas).pixel(4, 4), Some([0, 255, 255, 255]));
 }

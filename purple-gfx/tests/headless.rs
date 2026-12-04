@@ -1,4 +1,4 @@
-//! Headless GPU tests: draw, read the pixels back, check them.
+//! Headless GPU tests: render scenes, read the pixels back, check them.
 //! Needs a GPU adapter (a software one like llvmpipe works).
 #![cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 
@@ -14,8 +14,15 @@ fn gpu() -> Gpu {
 	Gpu::new_blocking().expect("these tests need a GPU adapter")
 }
 
-fn read(canvas: &mut Canvas) -> PixelBuffer {
+fn read(canvas: &Canvas) -> PixelBuffer {
 	pollster::block_on(canvas.read_pixels()).unwrap()
+}
+
+/// Render `scene` over `background` and read it back.
+fn render(canvas: &mut Canvas, background: Color, scene: &Scene) -> PixelBuffer {
+	canvas.set_background(background);
+	canvas.render(scene).unwrap();
+	read(canvas)
 }
 
 #[test]
@@ -24,12 +31,13 @@ fn canvases_on_separate_render_cores_draw_from_threads() {
 	let handles: Vec<_> = (0..3)
 		.map(|_| {
 			let core = gpu.create_render_core();
+			let fonts = gpu.fonts().clone();
 			std::thread::spawn(move || {
 				let mut canvas = core.create_canvas(16, 16).unwrap();
-				canvas.clear(Color::WHITE);
 				// Shapes text on this thread and caches glyphs in this core.
-				canvas.text("a", &TextStyle::new(8.0, Color::BLACK), Affine::IDENTITY);
-				let pixels = read(&mut canvas);
+				let mut scene = Scene::new();
+				scene.add(scene.root(), Text::new(&fonts, "a", &TextStyle::new(8.0, Color::BLACK)));
+				let pixels = render(&mut canvas, Color::WHITE, &scene);
 				assert_eq!(pixels.pixel(15, 15), Some(WHITE));
 			})
 		})
@@ -47,54 +55,107 @@ fn gpu_handles_are_send_and_sync() {
 	send_sync::<Texture>();
 	send_sync::<RenderCore>();
 	send::<Canvas>();
+	send_sync::<Scene>();
 }
 
 #[test]
 fn new_canvas_is_transparent() {
-	let mut canvas = gpu().create_canvas(8, 8).unwrap();
-	assert_eq!(read(&mut canvas).pixel(4, 4), Some([0, 0, 0, 0]));
+	let canvas = gpu().create_canvas(8, 8).unwrap();
+	assert_eq!(read(&canvas).pixel(4, 4), Some([0, 0, 0, 0]));
 }
 
 #[test]
-fn clear_then_fill() {
+fn background_then_fill() {
 	let mut canvas = gpu().create_canvas(64, 64).unwrap();
-	canvas.clear(Color::BLACK);
-	canvas.fill(&rect(16.0, 16.0, 32.0, 32.0), Color::RED, Affine::IDENTITY);
-	let px = read(&mut canvas);
+	let mut scene = Scene::new();
+	scene.add(scene.root(), Path::fill(&rect(16.0, 16.0, 32.0, 32.0), Color::RED));
+	let px = render(&mut canvas, Color::BLACK, &scene);
 	assert_eq!(px.pixel(2, 2), Some(BLACK));
 	assert_eq!(px.pixel(32, 32), Some(RED));
 	assert_eq!(px.pixel(60, 60), Some(BLACK));
 }
 
 #[test]
-fn contents_persist_until_cleared() {
+fn changing_a_node_changes_the_next_render() {
 	let mut canvas = gpu().create_canvas(32, 32).unwrap();
-	canvas.clear(Color::BLACK);
-	canvas.fill(&rect(0.0, 0.0, 16.0, 32.0), Color::RED, Affine::IDENTITY);
-	canvas.flush().unwrap();
-	canvas.fill(&rect(16.0, 0.0, 16.0, 32.0), Color::BLUE, Affine::IDENTITY);
-	let px = read(&mut canvas);
-	assert_eq!(px.pixel(4, 16), Some(RED), "first flush survived");
+	let mut scene = Scene::new();
+	let square = scene.add(scene.root(), Path::fill(&rect(0.0, 0.0, 16.0, 32.0), Color::RED));
+	let px = render(&mut canvas, Color::BLACK, &scene);
+	assert_eq!(px.pixel(4, 16), Some(RED));
+
+	scene[square].paint = Color::BLUE.into();
+	scene[square].transform = Affine::IDENTITY.translate(16, 0);
+	let px = render(&mut canvas, Color::BLACK, &scene);
+	assert_eq!(px.pixel(4, 16), Some(BLACK), "old place cleared");
 	assert_eq!(px.pixel(28, 16), Some(BLUE));
 
-	canvas.clear(Color::WHITE);
-	let px = read(&mut canvas);
-	assert_eq!(px.pixel(4, 16), Some(WHITE));
-	assert_eq!(px.pixel(28, 16), Some(WHITE));
+	scene.remove(square);
+	let px = render(&mut canvas, Color::BLACK, &scene);
+	assert_eq!(px.pixel(28, 16), Some(BLACK));
 }
 
 #[test]
-fn transform_moves_shapes() {
+fn no_background_draws_over_the_pixels() {
 	let mut canvas = gpu().create_canvas(32, 32).unwrap();
-	canvas.clear(Color::BLACK);
-	canvas.fill(
-		&rect(0.0, 0.0, 8.0, 8.0),
-		Color::GREEN,
-		Affine::IDENTITY.translate(20, 20),
+	canvas.clear(Color::BLACK).unwrap();
+	let mut scene = Scene::new();
+	scene.add(scene.root(), Path::fill(&rect(0.0, 0.0, 16.0, 32.0), Color::RED));
+	canvas.set_background(None);
+	canvas.render(&scene).unwrap();
+	let px = read(&canvas);
+	assert_eq!(px.pixel(4, 16), Some(RED));
+	assert_eq!(px.pixel(28, 16), Some(BLACK), "existing pixels kept");
+
+	canvas.clear(Color::WHITE).unwrap();
+	assert_eq!(read(&canvas).pixel(4, 16), Some(WHITE));
+}
+
+#[test]
+fn transforms_compose_through_groups_and_the_view() {
+	let mut canvas = gpu().create_canvas(64, 64).unwrap();
+	let mut scene = Scene::new();
+	let group = scene.add(scene.root(), Group::new().with_transform(Affine::IDENTITY.translate(10, 10)));
+	scene.add(
+		group,
+		Path::fill(&rect(0.0, 0.0, 4.0, 4.0), Color::GREEN).with_transform(Affine::IDENTITY.translate(6, 6)),
 	);
-	let px = read(&mut canvas);
-	assert_eq!(px.pixel(4, 4), Some(BLACK));
-	assert_eq!(px.pixel(24, 24), Some(GREEN));
+	// Node at 16..20; the view doubles it to 32..40.
+	canvas.set_view(Affine::IDENTITY.scale(2));
+	let px = render(&mut canvas, Color::BLACK, &scene);
+	assert_eq!(px.pixel(20, 20), Some(BLACK));
+	assert_eq!(px.pixel(36, 36), Some(GREEN));
+}
+
+#[test]
+fn group_opacity_clip_and_visibility() {
+	let mut canvas = gpu().create_canvas(32, 32).unwrap();
+	let mut scene = Scene::new();
+	let faded = scene.add(scene.root(), Group::new().with_opacity(0.5));
+	scene.add(faded, Path::fill(&rect(0.0, 0.0, 16.0, 16.0), Color::WHITE));
+	let clipped = scene.add(scene.root(), Group::new().with_clip(&rect(16.0, 16.0, 8.0, 8.0)));
+	scene.add(clipped, Path::fill(&rect(16.0, 16.0, 16.0, 16.0), Color::RED));
+
+	let px = render(&mut canvas, Color::BLACK, &scene);
+	let [r, g, b, a] = px.pixel(8, 8).unwrap();
+	assert!((120..=136).contains(&r) && r == g && g == b && a == 255, "half white: {r}");
+	assert_eq!(px.pixel(20, 20), Some(RED), "inside the clip");
+	assert_eq!(px.pixel(28, 28), Some(BLACK), "outside the clip");
+
+	scene[clipped].visible = false;
+	let px = render(&mut canvas, Color::BLACK, &scene);
+	assert_eq!(px.pixel(20, 20), Some(BLACK), "hidden");
+}
+
+#[test]
+fn children_draw_in_order() {
+	let mut canvas = gpu().create_canvas(8, 8).unwrap();
+	let mut scene = Scene::new();
+	let root = scene.root();
+	let red = scene.add(root, Path::fill(&rect(0.0, 0.0, 8.0, 8.0), Color::RED));
+	scene.add(root, Path::fill(&rect(0.0, 0.0, 8.0, 8.0), Color::BLUE));
+	assert_eq!(render(&mut canvas, Color::BLACK, &scene).pixel(4, 4), Some(BLUE));
+	scene.move_to(red, root);
+	assert_eq!(render(&mut canvas, Color::BLACK, &scene).pixel(4, 4), Some(RED));
 }
 
 #[test]
@@ -135,7 +196,7 @@ fn upload_dirty_only_sends_changes() {
 }
 
 #[test]
-fn draw_texture_pixelated_and_scaled() {
+fn image_pixelated_and_scaled() {
 	let gpu = gpu();
 	let mut buf = PixelBuffer::new(2, 2);
 	buf.set_pixel(0, 0, Color::RED);
@@ -145,14 +206,15 @@ fn draw_texture_pixelated_and_scaled() {
 	let tex = Texture::from_pixels(&gpu, &buf).unwrap();
 
 	let mut canvas = gpu.create_canvas(40, 40).unwrap();
-	canvas.clear(Color::BLACK);
+	let mut scene = Scene::new();
 	// 2x2 texture scaled 10x, placed at (10, 10): covers 10..30.
-	canvas.draw_texture_with(
-		&tex,
-		Affine::IDENTITY.translate(10, 10).scale(10),
-		ImageOptions::pixelated(),
+	scene.add(
+		scene.root(),
+		Image::new(&tex)
+			.with_options(ImageOptions::pixelated())
+			.with_transform(Affine::IDENTITY.translate(10, 10).scale(10)),
 	);
-	let px = read(&mut canvas);
+	let px = render(&mut canvas, Color::BLACK, &scene);
 	assert_eq!(px.pixel(5, 5), Some(BLACK));
 	assert_eq!(px.pixel(15, 15), Some(RED));
 	assert_eq!(px.pixel(25, 15), Some(GREEN));
@@ -162,68 +224,73 @@ fn draw_texture_pixelated_and_scaled() {
 }
 
 #[test]
-fn draw_canvas_into_canvas() {
+fn canvas_into_canvas() {
 	let gpu = gpu();
 	let mut src = gpu.create_canvas(8, 8).unwrap();
-	src.clear(Color::GREEN);
+	src.clear(Color::GREEN).unwrap();
 	let mut dst = gpu.create_canvas(32, 32).unwrap();
-	dst.clear(Color::BLACK);
-	dst.draw_canvas(&mut src, Affine::IDENTITY.translate(16, 16)).unwrap();
-	let px = read(&mut dst);
+	let mut scene = Scene::new();
+	scene.add(
+		scene.root(),
+		Image::new(src.texture()).with_transform(Affine::IDENTITY.translate(16, 16)),
+	);
+	let px = render(&mut dst, Color::BLACK, &scene);
 	assert_eq!(px.pixel(4, 4), Some(BLACK));
 	assert_eq!(px.pixel(20, 20), Some(GREEN));
 }
 
 #[test]
-fn dropping_a_texture_before_flush_is_safe() {
+fn the_scene_keeps_textures_alive() {
 	let gpu = gpu();
 	let mut buf = PixelBuffer::new(4, 4);
 	buf.fill(Color::RED);
 	let mut canvas = gpu.create_canvas(8, 8).unwrap();
+	let mut scene = Scene::new();
 	{
 		let tex = Texture::from_pixels(&gpu, &buf).unwrap();
-		canvas.draw_texture(&tex, Affine::IDENTITY);
-	} // the canvas keeps it alive until it renders
-	assert_eq!(read(&mut canvas).pixel(1, 1), Some(RED));
+		scene.add(scene.root(), Image::new(&tex));
+	}
+	assert_eq!(render(&mut canvas, Color::BLACK, &scene).pixel(1, 1), Some(RED));
+	// Removing (dropping) it after rendering is fine too.
+	let image = scene.children(scene.root()).next().unwrap();
+	scene.remove(image);
+	assert_eq!(render(&mut canvas, Color::BLACK, &scene).pixel(1, 1), Some(BLACK));
 }
 
 #[test]
 fn every_shape_renders() {
 	use std::f64::consts::PI;
 	let mut canvas = gpu().create_canvas(128, 128).unwrap();
-	canvas.clear(Color::BLACK);
-	let id = Affine::IDENTITY;
+	let mut scene = Scene::new();
+	let root = scene.root();
 	// Strokes first so the fills checked below sit on top.
 	let stroke = Stroke::new(2.0);
-	canvas.stroke(&line(0.0, 127.0, 127.0, 0.0), Color::WHITE, &stroke, id);
-	canvas.stroke(
-		&quad((0.0, 0.0), (64.0, 128.0), (128.0, 0.0)),
-		Color::GREEN,
-		&stroke,
-		id,
+	scene.add(root, Path::stroke(&line(0.0, 127.0, 127.0, 0.0), Color::WHITE, stroke.clone()));
+	scene.add(
+		root,
+		Path::stroke(&quad((0.0, 0.0), (64.0, 128.0), (128.0, 0.0)), Color::GREEN, stroke.clone()),
 	);
-	canvas.stroke(
-		&cubic((0.0, 64.0), (40.0, 0.0), (88.0, 128.0), (128.0, 64.0)),
-		Color::BLUE,
-		&stroke,
-		id,
+	scene.add(
+		root,
+		Path::stroke(
+			&cubic((0.0, 64.0), (40.0, 0.0), (88.0, 128.0), (128.0, 64.0)),
+			Color::BLUE,
+			stroke.clone(),
+		),
 	);
-	canvas.stroke(
-		&ellipse_arc(64.0, 64.0, 30.0, 20.0, 0.0, PI, 0.0),
-		Color::RED,
-		&stroke,
-		id,
+	scene.add(
+		root,
+		Path::stroke(&ellipse_arc(64.0, 64.0, 30.0, 20.0, 0.0, PI, 0.0), Color::RED, stroke),
 	);
-	canvas.fill(&rounded_rect(4.0, 4.0, 30.0, 20.0, 5.0), Color::RED, id);
-	canvas.fill(&circle(64.0, 64.0, 10.0), Color::GREEN, id);
-	canvas.fill(&circle_segment(100.0, 20.0, 15.0, 5.0, 0.0, PI), Color::BLUE, id);
-	canvas.fill(&ellipse(30.0, 100.0, 20.0, 10.0, 0.3), Color::WHITE, id);
-	canvas.fill(
-		&ellipse_segment(100.0, 100.0, 20.0, 10.0, 0.0, PI / 2.0, 0.0),
-		Color::RED,
-		id,
+	scene.add(root, Path::fill(&rounded_rect(4.0, 4.0, 30.0, 20.0, 5.0), Color::RED));
+	scene.add(root, Path::fill(&circle(64.0, 64.0, 10.0), Color::GREEN));
+	scene.add(root, Path::fill(&circle_segment(100.0, 20.0, 15.0, 5.0, 0.0, PI), Color::BLUE));
+	scene.add(root, Path::fill(&ellipse(30.0, 100.0, 20.0, 10.0, 0.3), Color::WHITE));
+	scene.add(
+		root,
+		Path::fill(&ellipse_segment(100.0, 100.0, 20.0, 10.0, 0.0, PI / 2.0, 0.0), Color::RED),
 	);
-	let px = read(&mut canvas);
+	let px = render(&mut canvas, Color::BLACK, &scene);
 	assert_eq!(px.pixel(64, 64), Some(GREEN), "circle centre");
 	assert_eq!(px.pixel(10, 14), Some(RED), "rounded rect body");
 }
@@ -234,4 +301,61 @@ fn rejects_bad_sizes() {
 	assert!(gpu.create_canvas(0, 10).is_err());
 	assert!(gpu.create_canvas(100_000, 10).is_err());
 	assert!(PixelBuffer::from_vec(2, 2, vec![0; 15]).is_err());
+}
+
+#[test]
+fn immediate_layer_renders_its_latest_build() {
+	let gpu = gpu();
+	let mut canvas = gpu.create_canvas(32, 32).unwrap();
+	let mut scene = gpu.create_scene();
+	let layer = scene.immediate(scene.root());
+	let draw = |scene: &mut Scene, x: f64| {
+		let mut g = scene.draw(layer);
+		g.fill(&rect(x, 0.0, 8.0, 8.0), Color::RED);
+		g.transformed(Affine::IDENTITY.translate(0, 16), |g| {
+			g.cached(&(), |g, ()| g.fill(&rect(0.0, 0.0, 8.0, 8.0), Color::BLUE));
+		});
+	};
+	draw(&mut scene, 0.0);
+	let px = render(&mut canvas, Color::BLACK, &scene);
+	assert_eq!(px.pixel(4, 4), Some(RED));
+	assert_eq!(px.pixel(4, 20), Some(BLUE));
+
+	draw(&mut scene, 16.0);
+	let px = render(&mut canvas, Color::BLACK, &scene);
+	assert_eq!(px.pixel(4, 4), Some(BLACK), "old build gone");
+	assert_eq!(px.pixel(20, 4), Some(RED));
+	assert_eq!(px.pixel(4, 20), Some(BLUE), "cached group reused, still drawn");
+}
+
+#[test]
+fn immediate_text_is_drawn_and_layer_opacity_applies() {
+	let gpu = gpu();
+	let mut canvas = gpu.create_canvas(64, 32).unwrap();
+	let mut scene = gpu.create_scene();
+	let layer = scene.immediate(scene.root());
+	let size = scene
+		.draw(layer)
+		.text("Hi", &TextStyle::new(24.0, Color::BLACK), Affine::IDENTITY);
+	assert!(size.width > 10.0);
+	let px = render(&mut canvas, Color::WHITE, &scene);
+	let dark = (0..32).flat_map(|y| (0..64).map(move |x| (x, y))).any(|(x, y)| px.pixel(x, y).unwrap()[0] < 100);
+	assert!(dark, "glyphs drawn");
+
+	scene[layer].opacity = 0.0;
+	let px = render(&mut canvas, Color::WHITE, &scene);
+	assert!((0..32).all(|y| (0..64).all(|x| px.pixel(x, y) == Some(WHITE))));
+}
+
+#[test]
+fn retained_hud_over_an_immediate_world() {
+	let gpu = gpu();
+	let mut canvas = gpu.create_canvas(16, 16).unwrap();
+	let mut scene = gpu.create_scene();
+	let world = scene.immediate(scene.root());
+	scene.add(scene.root(), Path::fill(&rect(0.0, 0.0, 8.0, 16.0), Color::GREEN));
+	scene.draw(world).fill(&rect(0.0, 0.0, 16.0, 16.0), Color::RED);
+	let px = render(&mut canvas, Color::BLACK, &scene);
+	assert_eq!(px.pixel(4, 8), Some(GREEN), "HUD on top");
+	assert_eq!(px.pixel(12, 8), Some(RED));
 }
