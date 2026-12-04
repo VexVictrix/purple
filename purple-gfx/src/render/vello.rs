@@ -5,24 +5,56 @@ use vello_gpu::kurbo::{self, Affine};
 use vello_gpu::peniko::{self, BlendMode, ImageSampler};
 use vello_gpu::{Image as VelloImage, ImageSource, Resources, Scene as VelloScene};
 
-use crate::scene::{Entry, Geometry, Group, Image, Node, Path, PathStyle, Scene, Text};
+use crate::scene::{Entry, Geometry, Group, Image, Node, Path, PathStyle, Region, Scene, Text};
 
 /// Record `scene` into `out` (which should be empty), with `view` mapping
 /// scene units to pixels. `resources` caches glyphs; it must belong to the
 /// render core `out` is rendered with.
-pub(crate) fn encode(scene: &Scene, out: &mut VelloScene, resources: &mut Resources, view: Affine) {
-	let mut encoder = Encoder { scene, out, resources };
+///
+/// With `only`, drawing is clipped to that region (device pixels) and
+/// leaves entirely outside it are skipped.
+pub(crate) fn encode(
+	scene: &Scene,
+	out: &mut VelloScene,
+	resources: &mut Resources,
+	view: Affine,
+	only: Option<&Region>,
+) {
+	if let Some(region) = only {
+		let mut clip = kurbo::BezPath::new();
+		for rect in region.rects() {
+			clip.extend(kurbo::Shape::path_elements(rect, 0.1));
+		}
+		out.set_transform(Affine::IDENTITY);
+		out.push_clip_path(&clip);
+	}
+	let mut encoder = Encoder {
+		scene,
+		out,
+		resources,
+		only,
+	};
 	encoder.entry(scene.root_entry(), view);
+	if only.is_some() {
+		encoder.out.pop_clip();
+	}
 }
 
 struct Encoder<'a> {
 	scene: &'a Scene,
 	out: &'a mut VelloScene,
 	resources: &'a mut Resources,
+	only: Option<&'a Region>,
 }
 
 impl Encoder<'_> {
 	fn entry(&mut self, entry: &Entry, transform: Affine) {
+		if let Some(region) = self.only
+			&& let Some(bounds) = entry.node.leaf_bounds(transform)
+			&& !region.intersects(bounds.inflate(1.0, 1.0))
+		{
+			return;
+		}
 		match &entry.node {
 			Node::Group(group) => self.group(group, &entry.children, transform),
 			Node::Path(path) => self.path(path, transform),

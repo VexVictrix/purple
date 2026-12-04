@@ -1,6 +1,6 @@
 # purple rewrite: notes and plan
 
-Status as of 2026-12-03: planning done and approved. Steps 1–3 are done; next is step 4 (damage) (see "Current state of the tree" at the end).
+Status as of 2026-12-03: planning done and approved. Steps 1–4 are done; next is step 5 (layer effects) (see "Current state of the tree" at the end).
 
 ## Why the rewrite
 
@@ -164,7 +164,7 @@ w.on.frame += |s, ctx| {
 1. ✅ Move files into the new layout with no behaviour change; tests stay green.
 2. ✅ Scene arena, node enum, retained API; flattening renderer via vello_gpu; Canvas renders Scenes; windows render `ctx.scene`.
 3. ✅ Immediate layers on the same arena: builder that replaces a group's children, call-site + key identity, `cached` fn-pointer memos with per-rebuild eviction, text/path caches.
-4. Damage: one dirty → region pass for both kinds, keyed/cached hash diffing against the previous build, partial redraw.
+4. ✅ Damage: one dirty → region pass for both kinds, keyed/cached hash diffing against the previous build, partial redraw.
 5. Layer effects, texture pool, `Reach`.
 6. Tiling, the `Global` fallback, layer caching.
 7. Typed window state, macros, examples and docs (one game example using immediate layers, one UI example using retained + damage + `OnDemand`).
@@ -183,9 +183,21 @@ w.on.frame += |s, ctx| {
 
 ## Current state of the tree
 
+Step 4 is done (not committed yet). Tests, clippy (native, `--no-default-features`, wasm), docs, `smoke` (all PASS), the resize check (600 frames, 0 mismatched), `application`, `windows` and `effects` pass. What it did:
+- `scene/damage.rs`: `Region` (device-space rects rounded out to whole pixels; overlapping ones merge, past 16 they collapse into the bounding box): `full`, `add`, `union`, `clip`, `rects`, `bounds`, `intersects`, `area`, `covers`
+- **Retained damage = a log of old bounds plus the version stamps.** Before a change (`get_mut`/`IndexMut`, `remove`, `clear`, `move_to`) the scene logs the node's current scene-space bounds with the change's version. `scene.damage_since(version, view) -> Option<Region>` unions the logged rects newer than `version` with the *current* bounds of every node stamped `changed` after it (a walk that skips unchanged subtrees, so the cost follows the change). This keeps the step 2 property that rendering takes `&Scene` and several canvases can each ask for damage since their own last render. `move_to` now stamps the moved node itself
+- Bounds: `Node::leaf_bounds` (shape bbox padded by half the stroke width × miter limit; text box padded by a quarter of its height; image rect), groups union their children, intersected with their clip; hidden groups have none. One pixel of slack is added in device space
+- The log holds at most 4096 entries; trimming the oldest half raises a floor, and damage since a version below it is `None` (full redraw). `set_damage_tracking(false)` makes changes log nothing and builders hash nothing (games pay nothing); turning it back on raises the floor. `scene.invalidate(rect)` adds damage by hand (e.g. new texture pixels)
+- **Immediate damage:** each `keyed` or `cached` group, and the layer's loose content (record id 0), gets a record per build: a hash of what it drew (`Node::hash_into`: geometry, paint, style, transforms; text by layout `Arc` pointer, so cached layouts compare equal; images by texture id) and its bounds, in layer coordinates. When the builder drops, records are compared with the previous build: equal → nothing; different → old ∪ new bounds; vanished → old; new → new. Contents of a `cached` group roll into its record (no nested records), so a hit reuses its stored hash and bounds. `draw(layer)` no longer stamps the layer `changed` (only `subtree`), so the damage walk doesn't take its new contents as all-new; the builder logs its own rects through the layer's scene transform
+- `Canvas::render(&scene) -> Region`, `render_full`, `pending_damage(&scene)`. The canvas remembers its last render (a `Weak` of the scene's token, the version, the view and its draw count). Same scene and view and nothing else drew → `damage_since`, clipped; otherwise full. Empty damage → nothing is sent to the GPU. A partial render clears just the damaged rects (`ClearSettings::Rects`), clips the encoding to them (`push_clip_path`) and skips leaves outside them. No background (draw-over mode) is always full
+- Windows turn damage tracking on unless `Redraw::Continuous`, and follow `set_redraw`. The surface still gets the whole backbuffer every frame
+- Tests: `Region` merging; damage of changes, adds/removes, group changes through the view, unchanged keyed/cached groups (none), a moved keyed group (only it), vanished groups, an undrawn layer (none), a moved layer (old ∪ new), unknown damage (tracking off, trimmed log); on the GPU, partial redraw equals a full redraw pixel for pixel, pixels outside the damage are kept (shown with texture pixels the scene can't see, then `invalidate`), and every reason for a full redraw
+- Not done: groups aren't culled as a whole in partial renders (only leaves, since group bounds would need a walk); effect margins come with step 5
+
+
 Step 1 is committed (`73dafbf`, version 0.1.2).
 
-Step 3 is done (not committed yet; step 2 isn't either). Tests, clippy (native, `--no-default-features`, wasm), docs, `smoke` (all PASS), the resize check (600 frames, 0 mismatched), `application`, `windows` and `effects` pass. What it did:
+Step 3 is done (committed with step 2 as `ebe8e77`). Tests, clippy (native, `--no-default-features`, wasm), docs, `smoke` (all PASS), the resize check (600 frames, 0 mismatched), `application`, `windows` and `effects` pass. What it did:
 - `scene/immediate.rs`: `scene.immediate(parent) -> Layer` (a `Copy` handle; `layer.group()` is its `NodeId<Group>`, and `scene[layer]` is the group). `scene.draw(layer) -> Builder`: it detaches the layer's children, the builder appends new ones, and dropping it frees whatever of the old build wasn't reused. One version bump per build (the layer is stamped changed), not one per node
 - `Builder`: `add(node)`, `fill`, `stroke`, `text(str, style, transform) -> size`, `draw_text(layout, transform)`, `image`/`image_with`, `group(Group, f)`, `transformed(affine, f)`, `keyed(key, f)`, `cached(&deps, fn)`, `fonts()`
 - Identity = hash of (enclosing keyed/cached identity, `#[track_caller]` call site, key) plus an occurrence count within the build, so unkeyed loops still get distinct identities by position. `cached` stores the deps' hash (`D: Hash + ?Sized`, std `DefaultHasher`) and, on a hit, *moves* the old group (subtree and all) into the new build. Nested caches inside a reused group survive because their nodes are still alive; an entry is evicted when it wasn't used in the build and its node was freed with the old build. Per-rebuild eviction, never per frame: an undrawn layer keeps everything
@@ -195,7 +207,7 @@ Step 3 is done (not committed yet; step 2 isn't either). Tests, clippy (native, 
 - `Paint::Gradient` and `PathStyle::Stroke` are boxed, so a `Node` (arena slot) is at most 160 bytes, down from ~320 (`nodes_stay_small` test)
 - `effects`, `resize`, `windows`' shapes window, the web demo and the `window_macro` test draw through immediate layers; `application` and the `pixels` window stay retained
 
-Step 2 is done (not committed yet). Every test, clippy (native, `--no-default-features`, wasm), docs, `smoke` (all PASS) and the resize check (600 frames, 0 mismatched) pass; `application`, `windows`, `effects` and `headless` run. What it did, and where it differs from the sketch above:
+Step 2 is done (committed as `ebe8e77`). Every test, clippy (native, `--no-default-features`, wasm), docs, `smoke` (all PASS) and the resize check (600 frames, 0 mismatched) pass; `application`, `windows`, `effects` and `headless` run. What it did, and where it differs from the sketch above:
 - `scene/arena.rs` (slots + generations + free list), `handle.rs` (`NodeId<K = Node>`, `erase()`), `node.rs` (`Node` enum: `Group`, `Path`, `Text`, `Image`; sealed `Kind` trait for typed indexing), `mod.rs` (`Scene`: `root`, `add`, `insert`, `group`, `remove`, `clear`, `move_to`, `get`/`get_mut`, `Index`/`IndexMut`, `children`, `parent`, `len`, `capacity`, `version`, `changed_since`)
 - The leaf for shapes is **`Path`** (`Path::fill(&shape, paint)`, `Path::stroke(&shape, paint, stroke)`), not `Shape`: kurbo's `Shape` trait already has that name in the prelude. Rectangles stay rectangles (`Geometry::Rect`) for vello's fast path
 - `scene.group(parent)` instead of `scene.retained(parent)`: in step 2 every group is retained; step 3 adds `scene.immediate(parent)`

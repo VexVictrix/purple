@@ -43,8 +43,10 @@
 //!   locals into these for you.
 //! - **Drawing** ([`Scene`]): every window has a scene, `w.scene` / `ctx.scene`.
 //!   After the `frame` listeners run, the window renders it into its canvas
-//!   (`ctx.canvas`, the backbuffer) and shows it; when the scene hasn't changed,
-//!   the last render is shown again. A `frame` listener can also render or run
+//!   (`ctx.canvas`, the backbuffer) and shows it, redrawing only the parts that
+//!   changed; when nothing changed, the last render is shown again. Under
+//!   [`Redraw::Continuous`] the scene doesn't track damage and every frame is a
+//!   full redraw. A `frame` listener can also render or run
 //!   effects on `ctx.canvas` itself, and the window then shows the canvas as is.
 //! - **The context** ([`WindowContext`]): `ctx.scene`, `ctx.canvas`, `ctx.input`,
 //!   `ctx.vars` and `ctx.on` are fields, so they can be used together; `ctx.window()`

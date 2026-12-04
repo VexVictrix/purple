@@ -359,3 +359,95 @@ fn retained_hud_over_an_immediate_world() {
 	assert_eq!(px.pixel(4, 8), Some(GREEN), "HUD on top");
 	assert_eq!(px.pixel(12, 8), Some(RED));
 }
+
+/// A scene with a bit of everything, and a node to move.
+fn busy_scene(gpu: &Gpu) -> (Scene, NodeId<Path>, Layer) {
+	let mut scene = gpu.create_scene();
+	let root = scene.root();
+	let faded = scene.add(root, Group::new().with_opacity(0.6));
+	scene.add(faded, Path::fill(&rect(4.0, 4.0, 40.0, 40.0), Color::GREEN));
+	scene.add(
+		root,
+		Text::new(gpu.fonts(), "damage", &TextStyle::new(14.0, Color::WHITE)).with_transform(Affine::IDENTITY.translate(4, 70)),
+	);
+	let mover = scene.add(root, Path::fill(&circle(80.0, 20.0, 8.0), Color::RED));
+	let layer = scene.immediate(root);
+	{
+		let mut g = scene.draw(layer);
+		g.keyed(1, |g| g.fill(&rect(60.0, 60.0, 10.0, 10.0), Color::BLUE));
+		g.keyed(2, |g| g.stroke(&circle(100.0, 90.0, 6.0), Color::WHITE, &Stroke::new(2.0)));
+	}
+	(scene, mover, layer)
+}
+
+#[test]
+fn partial_redraw_matches_a_full_redraw() {
+	let gpu = gpu();
+	let (mut scene, mover, layer) = busy_scene(&gpu);
+	let mut canvas = gpu.create_canvas(128, 128).unwrap();
+	canvas.set_background(Color::BLACK);
+	assert!(canvas.render(&scene).unwrap().covers(canvas.size()), "first render is full");
+
+	scene[mover].transform = Affine::IDENTITY.translate(-60, 40);
+	{
+		let mut g = scene.draw(layer);
+		g.keyed(1, |g| g.fill(&rect(60.0, 60.0, 10.0, 10.0), Color::BLUE));
+		g.keyed(2, |g| g.stroke(&circle(110.0, 100.0, 6.0), Color::WHITE, &Stroke::new(2.0)));
+	}
+	let region = canvas.render(&scene).unwrap();
+	assert!(!region.is_empty() && region.area() < 128.0 * 128.0 / 4.0, "{region:?}");
+
+	let mut reference = gpu.create_canvas(128, 128).unwrap();
+	let expected = render(&mut reference, Color::BLACK, &scene);
+	assert_eq!(read(&canvas).pixels(), expected.pixels());
+}
+
+#[test]
+fn pixels_outside_the_damage_are_kept() {
+	let gpu = gpu();
+	let mut pixels = PixelBuffer::new(8, 8);
+	pixels.fill(Color::RED);
+	let texture = Texture::from_pixels(&gpu, &pixels).unwrap();
+	let mut scene = Scene::new();
+	scene.add(scene.root(), Image::new(&texture));
+	let dot = scene.add(scene.root(), Path::fill(&rect(20.0, 20.0, 4.0, 4.0), Color::WHITE));
+	let mut canvas = gpu.create_canvas(32, 32).unwrap();
+	assert_eq!(render(&mut canvas, Color::BLACK, &scene).pixel(4, 4), Some(RED));
+
+	// New texture pixels the scene can't see, then a change elsewhere.
+	pixels.fill(Color::BLUE);
+	texture.upload_dirty(&mut pixels).unwrap();
+	scene[dot].paint = Color::GREEN.into();
+	let region = canvas.render(&scene).unwrap();
+	let px = read(&canvas);
+	assert_eq!(px.pixel(22, 22), Some(GREEN));
+	assert_eq!(px.pixel(4, 4), Some(RED), "not redrawn: {region:?}");
+
+	// Invalidating it brings the new pixels in.
+	scene.invalidate(rect(0.0, 0.0, 8.0, 8.0));
+	canvas.render(&scene).unwrap();
+	assert_eq!(read(&canvas).pixel(4, 4), Some(BLUE));
+}
+
+#[test]
+fn renders_with_nothing_changed_redraw_nothing() {
+	let gpu = gpu();
+	let (scene, _, _) = busy_scene(&gpu);
+	let mut canvas = gpu.create_canvas(64, 64).unwrap();
+	canvas.render(&scene).unwrap();
+	assert!(canvas.pending_damage(&scene).is_empty());
+	assert!(canvas.render(&scene).unwrap().is_empty());
+
+	// A new view, another scene, an effect or no damage tracking: all full.
+	canvas.set_view(Affine::IDENTITY.scale(0.5));
+	assert!(canvas.render(&scene).unwrap().covers(canvas.size()));
+	let other = Scene::new();
+	assert!(canvas.render(&other).unwrap().covers(canvas.size()));
+	assert!(canvas.render(&scene).unwrap().covers(canvas.size()));
+	canvas.clear(Color::WHITE).unwrap();
+	assert!(canvas.render(&scene).unwrap().covers(canvas.size()));
+	let mut untracked = gpu.create_scene();
+	untracked.set_damage_tracking(false);
+	canvas.render(&untracked).unwrap();
+	assert!(canvas.render(&untracked).unwrap().covers(canvas.size()));
+}

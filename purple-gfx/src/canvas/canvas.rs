@@ -1,13 +1,13 @@
-use std::sync::MutexGuard;
+use std::sync::{Arc, MutexGuard, Weak};
 
-use vello_gpu::{ClearSettings, RenderOptions, RenderTarget, Scene as VelloScene, TargetInit};
+use vello_gpu::{ClearSettings, RectU16, RenderOptions, RenderTarget, Scene as VelloScene, TargetInit};
 
 use crate::Result;
 use crate::color::Color;
 use crate::gpu::Texture;
 use crate::gpu::{CoreState, Gpu, SharedCore};
 use crate::math::{Affine, Dimensions};
-use crate::scene::Scene;
+use crate::scene::{Region, Scene};
 use crate::shader::{CustomPass, Effect, EffectParams};
 
 /// Canvas textures are allocated in steps of this many pixels, so resizing
@@ -22,6 +22,12 @@ const SIZE_STEP: u32 = 256;
 /// the pixels afterwards. The pixels stay until the next render, resize or
 /// [`clear`](Canvas::clear), so the texture can be drawn elsewhere (an
 /// [`Image`](crate::scene::Image) node) any number of times.
+///
+/// Rendering the same scene again redraws only what changed since (its
+/// [damage](Scene::damage_since)): the rest of the pixels are kept. A
+/// change of scene, view or size, anything else that touched the pixels
+/// (effects, clears), a missing background, or a scene that doesn't track
+/// damage means a full redraw.
 ///
 /// ```no_run
 /// use purple_gfx::prelude::*;
@@ -46,6 +52,9 @@ pub struct Canvas {
 	view: Affine,
 	/// Counts renders, clears, effects, custom passes and resizes.
 	draws: u64,
+	/// What the pixels show, if they show a scene render: what the next
+	/// render's damage is relative to.
+	last: Option<LastRender>,
 	/// Copy of the canvas used by in-place effects; made on first use.
 	scratch: Option<Texture>,
 	/// The renderer this canvas draws with (see [`RenderCore`](crate::gpu::RenderCore)).
@@ -62,6 +71,7 @@ impl Canvas {
 			background: Some(Color::TRANSPARENT),
 			view: Affine::IDENTITY,
 			draws: 0,
+			last: None,
 			scratch: None,
 			core,
 		})
@@ -171,42 +181,104 @@ impl Canvas {
 		Ok(())
 	}
 
-	/// Draw `scene` (see the [type docs](Canvas)).
-	pub fn render(&mut self, scene: &Scene) -> Result<()> {
-		self.submit_then(Some(scene), |_| {})
+	/// Draw `scene`, redrawing only what changed since this canvas last
+	/// rendered it (see the [type docs](Canvas)). Returns what was redrawn,
+	/// in pixels; empty if nothing changed (nothing is sent to the GPU then).
+	pub fn render(&mut self, scene: &Scene) -> Result<Region> {
+		self.submit_then(Some(scene), false, |_| {})
+	}
+
+	/// Draw all of `scene`, whatever changed.
+	pub fn render_full(&mut self, scene: &Scene) -> Result<Region> {
+		self.submit_then(Some(scene), true, |_| {})
+	}
+
+	/// What [`render`](Self::render) would redraw now, without rendering.
+	pub fn pending_damage(&self, scene: &Scene) -> Region {
+		self.damage(scene, false)
 	}
 
 	/// Render `scene` (if any), then record `then` into the same command
 	/// buffer, so both go to the GPU in one submit.
 	/// For purple-app's windows; not public API.
 	#[doc(hidden)]
-	pub fn render_then(&mut self, scene: Option<&Scene>, then: impl FnOnce(&mut wgpu::CommandEncoder)) -> Result<()> {
-		self.submit_then(scene, then)
+	pub fn render_then(
+		&mut self,
+		scene: Option<&Scene>,
+		then: impl FnOnce(&mut wgpu::CommandEncoder),
+	) -> Result<Region> {
+		self.submit_then(scene, false, then)
+	}
+
+	/// What a render of `scene` must redraw, clipped to the canvas.
+	fn damage(&self, scene: &Scene, full: bool) -> Region {
+		let size = self.size();
+		let since = self.last.as_ref().filter(|last| {
+			!full
+				&& self.background.is_some()
+				&& last.draws == self.draws
+				&& last.view == self.view
+				&& last.scene.upgrade().is_some_and(|token| Arc::ptr_eq(&token, scene.token()))
+		});
+		match since.and_then(|last| scene.damage_since(last.version, self.view)) {
+			Some(mut region) => {
+				region.clip(size);
+				region
+			}
+			None => Region::full(size),
+		}
 	}
 
 	fn submit_then(
 		&mut self,
 		scene: Option<&Scene>,
+		full: bool,
 		then: impl FnOnce(&mut wgpu::CommandEncoder),
-	) -> Result<()> {
-		let gpu = self.texture.gpu();
+	) -> Result<Region> {
+		let gpu = self.texture.gpu().clone();
 		let mut encoder = gpu.device().create_command_encoder(&wgpu::CommandEncoderDescriptor {
 			label: Some("purple canvas"),
 		});
-		let Some(scene) = scene else {
+		let damage = scene.map(|scene| self.damage(scene, full)).unwrap_or_default();
+		let Some(scene) = scene.filter(|_| !damage.is_empty()) else {
 			then(&mut encoder);
 			gpu.submit([encoder.finish()]);
-			return Ok(());
+			if let (Some(scene), Some(last)) = (scene, &mut self.last) {
+				// Nothing changed: the pixels show this version too.
+				last.version = scene.version();
+			}
+			return Ok(damage);
+		};
+		let partial = !damage.covers(self.size());
+		let rects: Vec<RectU16> = if partial {
+			damage
+				.rects()
+				.iter()
+				.map(|r| RectU16 {
+					x0: r.x0 as u16,
+					y0: r.y0 as u16,
+					x1: r.x1 as u16,
+					y1: r.y1 as u16,
+				})
+				.collect()
+		} else {
+			Vec::new()
 		};
 		let mut options = RenderOptions::default();
 		options.target_init = match self.background {
+			// Partial renders always have a background (see `damage`).
+			Some(color) if partial => TargetInit::Clear(ClearSettings::Rects {
+				color: color.into(),
+				rects: &rects,
+			}),
 			Some(color) => TargetInit::Clear(ClearSettings::Viewport { color: color.into() }),
 			None => TargetInit::SrcOver,
 		};
 		let result = {
 			let mut core = lock(&self.core);
 			let core = &mut *core;
-			crate::render::encode(scene, &mut self.encoding, &mut core.resources, self.view.0);
+			let only = partial.then_some(&damage);
+			crate::render::encode(scene, &mut self.encoding, &mut core.resources, self.view.0, only);
 			let bindings = gpu.read_bindings();
 			let result = core.renderer.render(
 				&self.encoding,
@@ -227,7 +299,14 @@ impl Canvas {
 		};
 		self.encoding.reset();
 		self.draws += 1;
-		result.map_err(Into::into)
+		self.last = Some(LastRender {
+			scene: Arc::downgrade(scene.token()),
+			version: scene.version(),
+			view: self.view,
+			draws: self.draws,
+		});
+		result?;
+		Ok(damage)
 	}
 
 	/// Run `effect` over this canvas in place: it reads the current
@@ -312,4 +391,14 @@ fn lock(core: &SharedCore) -> MutexGuard<'_, CoreState> {
 	// A panic while rendering leaves nothing half-written that later
 	// renders depend on, so poisoning is ignored.
 	core.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// See [`Canvas::last`].
+struct LastRender {
+	scene: Weak<()>,
+	version: u64,
+	view: Affine,
+	/// The canvas's draw count right after: if it moved, something else
+	/// drew since.
+	draws: u64,
 }

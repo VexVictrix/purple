@@ -64,11 +64,13 @@
 //! `circle`, …) are short constructors for them.
 
 mod arena;
+mod damage;
 mod handle;
 mod immediate;
 mod node;
 mod shape;
 
+pub use damage::Region;
 pub use handle::NodeId;
 pub use immediate::{Builder, Layer};
 pub use node::{Geometry, Group, Image, Kind, Node, Path, PathStyle, Text};
@@ -78,9 +80,12 @@ pub use vello_gpu::peniko::{BlendMode, Compose, Mix};
 pub(crate) use arena::Entry;
 use arena::Arena;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::ops::{Index, IndexMut};
+use std::sync::Arc as StdArc;
+
+use vello_gpu::kurbo;
 
 use crate::text::Fonts;
 use immediate::LayerState;
@@ -95,7 +100,24 @@ pub struct Scene {
 	/// Immediate layers' caches, by the slot of the layer's group. Taken out
 	/// while a layer is being built.
 	layers: HashMap<u32, LayerState>,
+	/// Whether changes record damage (see [`Scene::set_damage_tracking`]).
+	tracking: bool,
+	/// Scene-space bounds of what changes covered *before* they happened
+	/// (removed nodes, old positions, immediate layers' changed groups),
+	/// with the version of the change. New bounds come from the version
+	/// stamps when damage is asked for.
+	damage_log: VecDeque<(u64, Rect)>,
+	/// Damage since a version before this one is unknown (the log was
+	/// trimmed, or tracking was off).
+	damage_floor: u64,
+	/// Identifies this scene to the canvases that render it (they keep a
+	/// `Weak` of it): no global id counter needed.
+	token: StdArc<()>,
 }
+
+/// Past this many entries the oldest half of the damage log is dropped;
+/// a canvas that last rendered before them redraws everything.
+const DAMAGE_LOG_MAX: usize = 4096;
 
 /// The root group is always slot 0, generation 0, and is never removed.
 const ROOT: u32 = 0;
@@ -123,6 +145,10 @@ impl Scene {
 			version: 0,
 			fonts: None,
 			layers: HashMap::new(),
+			tracking: true,
+			damage_log: VecDeque::new(),
+			damage_floor: 0,
+			token: StdArc::new(()),
 		}
 	}
 
@@ -195,8 +221,9 @@ impl Scene {
 		let entry = self.arena.get(id.index, id.generation)?;
 		K::get(&entry.node)?;
 		let parent = entry.parent.expect("non-root nodes have a parent");
-		self.arena.entry_mut(parent).children.retain(|&c| c != id.index);
 		self.version += 1;
+		self.log_old_bounds(id.index);
+		self.arena.entry_mut(parent).children.retain(|&c| c != id.index);
 		self.touch_ancestors(parent);
 		let node = self.free_subtree(id.index);
 		K::from_node(node)
@@ -204,14 +231,18 @@ impl Scene {
 
 	/// Remove every child of `group` (and everything in them).
 	pub fn clear(&mut self, group: NodeId<Group>) {
-		let children = std::mem::take(&mut self.group_entry_mut(group).children);
-		if children.is_empty() {
+		if self.group_entry(group).children.is_empty() {
 			return;
 		}
+		self.version += 1;
+		let children = self.group_entry(group).children.clone();
+		for &child in &children {
+			self.log_old_bounds(child);
+		}
+		self.group_entry_mut(group).children.clear();
 		for child in children {
 			self.free_subtree(child);
 		}
-		self.version += 1;
 		self.touch_ancestors(group.index);
 	}
 
@@ -229,10 +260,15 @@ impl Scene {
 			assert!(a != id.index, "Scene::move_to: {parent:?} is inside {id:?}");
 			ancestor = self.arena.entry(a).parent;
 		}
+		self.version += 1;
+		self.log_old_bounds(id.index);
 		self.arena.entry_mut(old_parent).children.retain(|&c| c != id.index);
 		self.arena.entry_mut(parent.index).children.push(id.index);
-		self.arena.entry_mut(id.index).parent = Some(parent.index);
-		self.version += 1;
+		let entry = self.arena.entry_mut(id.index);
+		entry.parent = Some(parent.index);
+		// Its new place is new bounds.
+		entry.changed = self.version;
+		entry.subtree = self.version;
 		self.touch_ancestors(old_parent);
 		self.touch_ancestors(parent.index);
 	}
@@ -248,6 +284,7 @@ impl Scene {
 		let entry = self.arena.get(id.index, id.generation)?;
 		K::get(&entry.node)?;
 		self.version += 1;
+		self.log_old_bounds(id.index);
 		let version = self.version;
 		let entry = self.arena.entry_mut(id.index);
 		entry.changed = version;
@@ -306,6 +343,167 @@ impl Scene {
 		self.arena
 			.get(node.index, node.generation)
 			.is_some_and(|e| e.subtree > version)
+	}
+
+	/// Whether changes record damage, so a canvas can redraw only what
+	/// changed (on by default). Turn it off for scenes that change all over
+	/// every frame (games): changes then cost nothing extra, and every
+	/// render redraws everything. Turning it back on makes the next render
+	/// of every canvas a full one.
+	pub fn set_damage_tracking(&mut self, on: bool) {
+		if on && !self.tracking {
+			self.damage_floor = self.version;
+		}
+		if !on {
+			self.damage_log.clear();
+		}
+		self.tracking = on;
+	}
+
+	pub fn damage_tracking(&self) -> bool {
+		self.tracking
+	}
+
+	/// Mark `rect` (scene units) as changed, for changes the scene can't
+	/// see: new pixels in a texture an [`Image`] shows, say.
+	pub fn invalidate(&mut self, rect: Rect) {
+		self.version += 1;
+		self.log_rect(rect);
+		self.arena.entry_mut(ROOT).subtree = self.version;
+	}
+
+	/// What changed after `version`, in the device space of a canvas with
+	/// `view` (unclipped). `None` if that isn't known: damage tracking is
+	/// off, or was off then, or so much changed since that the record was
+	/// trimmed. Then everything should be redrawn.
+	pub fn damage_since(&self, version: u64, view: crate::math::Affine) -> Option<Region> {
+		if !self.tracking || version < self.damage_floor {
+			return None;
+		}
+		let mut rects = Vec::new();
+		// Old bounds, logged when the changes happened.
+		for &(v, rect) in self.damage_log.iter().rev() {
+			if v <= version {
+				break;
+			}
+			rects.push(rect);
+		}
+		// New bounds, from the version stamps.
+		self.collect_new_bounds(ROOT, kurbo::Affine::IDENTITY, version, &mut rects);
+		let mut region = Region::new();
+		for rect in rects {
+			// A pixel of slack for antialiasing.
+			region.add(view.0.transform_rect_bbox(rect).inflate(1.0, 1.0));
+		}
+		Some(region)
+	}
+
+	/// For canvases: tells this scene apart from others.
+	pub(crate) fn token(&self) -> &StdArc<()> {
+		&self.token
+	}
+
+	/// The scene-space bounds of `index`'s subtree, through `parent`
+	/// (its parent's scene transform). `None` if nothing in it draws.
+	fn subtree_bounds(&self, index: u32, parent: kurbo::Affine) -> Option<Rect> {
+		let entry = self.arena.entry(index);
+		let Node::Group(group) = &entry.node else {
+			return entry.node.leaf_bounds(parent);
+		};
+		if !group.visible {
+			return None;
+		}
+		let transform = parent * group.transform.0;
+		let bounds = entry
+			.children
+			.iter()
+			.filter_map(|&c| self.subtree_bounds(c, transform))
+			.reduce(|a, b| a.union(b))?;
+		match &group.clip {
+			Some(clip) => {
+				let clipped = bounds.intersect(transform.transform_rect_bbox(kurbo::Shape::bounding_box(clip)));
+				(clipped.width() > 0.0 && clipped.height() > 0.0).then_some(clipped)
+			}
+			None => Some(bounds),
+		}
+	}
+
+	/// The scene transform of `index`'s parent, or `None` if an ancestor
+	/// is hidden (nothing under it draws).
+	fn parent_transform(&self, index: u32) -> Option<kurbo::Affine> {
+		let mut transform = kurbo::Affine::IDENTITY;
+		let mut at = self.arena.entry(index).parent;
+		while let Some(i) = at {
+			let entry = self.arena.entry(i);
+			if let Node::Group(group) = &entry.node {
+				if !group.visible {
+					return None;
+				}
+				transform = group.transform.0 * transform;
+			}
+			at = entry.parent;
+		}
+		Some(transform)
+	}
+
+	/// The scene transform of what's drawn inside group `index`.
+	pub(crate) fn content_transform(&self, index: u32) -> Option<kurbo::Affine> {
+		let Node::Group(group) = &self.arena.entry(index).node else {
+			return None;
+		};
+		if !group.visible {
+			return None;
+		}
+		Some(self.parent_transform(index)? * group.transform.0)
+	}
+
+	/// Before `index` changes: log where it was.
+	fn log_old_bounds(&mut self, index: u32) {
+		if !self.tracking {
+			return;
+		}
+		if let Some(rect) = self.parent_transform(index).and_then(|t| self.subtree_bounds(index, t)) {
+			self.log_rect(rect);
+		}
+	}
+
+	/// Log `rect` (scene space) as damage at the current version.
+	pub(crate) fn log_rect(&mut self, rect: Rect) {
+		if !self.tracking {
+			return;
+		}
+		if self.damage_log.len() >= DAMAGE_LOG_MAX {
+			let (version, _) = self.damage_log[DAMAGE_LOG_MAX / 2 - 1];
+			self.damage_floor = self.damage_floor.max(version);
+			self.damage_log.drain(..DAMAGE_LOG_MAX / 2);
+		}
+		self.damage_log.push_back((self.version, rect));
+	}
+
+	/// Push the current bounds of everything that changed after `version`.
+	/// Immediate layers' contents are skipped: their builds log their own
+	/// damage.
+	fn collect_new_bounds(&self, index: u32, parent: kurbo::Affine, version: u64, out: &mut Vec<Rect>) {
+		let entry = self.arena.entry(index);
+		if entry.subtree <= version {
+			return;
+		}
+		if entry.changed > version {
+			out.extend(self.subtree_bounds(index, parent));
+			return;
+		}
+		if self.layers.contains_key(&index) {
+			return;
+		}
+		if let Node::Group(group) = &entry.node {
+			if !group.visible {
+				return;
+			}
+			let transform = parent * group.transform.0;
+			for &child in &entry.children {
+				self.collect_new_bounds(child, transform, version, out);
+			}
+		}
 	}
 
 	/// For the renderer: the root's entry.

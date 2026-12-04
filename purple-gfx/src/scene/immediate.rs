@@ -16,8 +16,9 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::{Index, IndexMut};
 use std::panic::Location;
 
-use vello_gpu::kurbo::{Shape, Stroke};
+use vello_gpu::kurbo::{self, Rect, Shape, Stroke};
 
+use super::node::hash_affine;
 use super::{Group, Image, Kind, Node, NodeId, Path, Scene, Text};
 use crate::color::{ImageOptions, Paint};
 use crate::gpu::Texture;
@@ -48,6 +49,9 @@ pub(crate) struct LayerState {
 	cache: HashMap<u64, CacheEntry>,
 	/// Text laid out in the last build, by content.
 	text: HashMap<u64, TextEntry>,
+	/// What each `keyed`/`cached` group (and the loose content, id
+	/// [`LOOSE`]) drew in the last build, for damage.
+	records: HashMap<u64, Record>,
 	/// Counts builds; entries remember the last build that used them.
 	builds: u64,
 }
@@ -58,6 +62,55 @@ struct CacheEntry {
 	/// Hash of the inputs the group was built from.
 	deps: u64,
 	used: u64,
+	/// What the group draws, in its own coordinates (see [`Unit`]).
+	output: u64,
+	bounds: Option<Rect>,
+}
+
+/// What a group drew in a build, in layer coordinates.
+#[derive(Clone, Copy, PartialEq)]
+struct Record {
+	/// Hash of what it drew and where.
+	hash: u64,
+	bounds: Option<Rect>,
+}
+
+/// The record id of the content not inside any `keyed`/`cached` group.
+const LOOSE: u64 = 0;
+
+/// A `keyed`/`cached` group being built: a hash of what it draws and its
+/// bounds, both in its own coordinates.
+struct Unit {
+	id: u64,
+	hasher: DefaultHasher,
+	bounds: Option<Rect>,
+	/// From the unit's coordinates to where drawing goes now.
+	rel: kurbo::Affine,
+	/// From the unit's coordinates to the layer's.
+	start: kurbo::Affine,
+}
+
+impl Unit {
+	fn new(id: u64, start: kurbo::Affine) -> Self {
+		Self {
+			id,
+			hasher: DefaultHasher::new(),
+			bounds: None,
+			rel: kurbo::Affine::IDENTITY,
+			start,
+		}
+	}
+
+	fn grow(&mut self, bounds: Option<Rect>) {
+		self.bounds = union(self.bounds, bounds);
+	}
+}
+
+fn union(a: Option<Rect>, b: Option<Rect>) -> Option<Rect> {
+	match (a, b) {
+		(Some(a), Some(b)) => Some(a.union(b)),
+		(a, b) => a.or(b),
+	}
 }
 
 struct TextEntry {
@@ -90,13 +143,15 @@ impl Scene {
 		state.builds += 1;
 		self.version += 1;
 		let version = self.version;
+		// Only the subtree stamp: the layer reports its own damage when the
+		// build ends, instead of all of its new contents.
 		let entry = self.arena.entry_mut(index);
-		entry.changed = version;
 		entry.subtree = version;
 		let old = std::mem::take(&mut entry.children);
 		if let Some(parent) = entry.parent {
 			self.touch_ancestors(parent);
 		}
+		let track = self.tracking;
 		Builder {
 			scene: self,
 			layer: index,
@@ -105,6 +160,11 @@ impl Scene {
 			state,
 			old,
 			seen: HashMap::new(),
+			track,
+			transform: kurbo::Affine::IDENTITY,
+			units: vec![Unit::new(LOOSE, kurbo::Affine::IDENTITY)],
+			in_cached: 0,
+			records: HashMap::new(),
 		}
 	}
 }
@@ -142,12 +202,25 @@ pub struct Builder<'s> {
 	old: Vec<u32>,
 	/// How often each identity came up in this build.
 	seen: HashMap<u64, u32>,
+	/// Whether to hash and measure what's drawn (the scene tracks damage).
+	track: bool,
+	/// From where drawing goes now to the layer's coordinates.
+	transform: kurbo::Affine,
+	/// The groups being measured, innermost last; the first is [`LOOSE`].
+	units: Vec<Unit>,
+	/// How many `cached` groups we're inside: their contents are measured
+	/// as part of them, with no records of their own.
+	in_cached: u32,
+	/// This build's records.
+	records: HashMap<u64, Record>,
 }
 
 impl<'s> Builder<'s> {
 	/// Add any node (a [`Path`], [`Text`], [`Image`] or an empty [`Group`]).
 	pub fn add<K: Kind>(&mut self, node: K) {
-		self.scene.push_child(self.parent, node.into_node());
+		let node = node.into_node();
+		self.measure(&node);
+		self.scene.push_child(self.parent, node);
 	}
 
 	pub fn fill(&mut self, shape: &impl Shape, paint: impl Into<Paint>) {
@@ -212,8 +285,11 @@ impl<'s> Builder<'s> {
 
 	/// Draw into a child group with `group`'s transform, opacity, clip and blend.
 	pub fn group(&mut self, group: Group, f: impl FnOnce(&mut Self)) {
-		let (index, _) = self.scene.push_child(self.parent, Node::Group(group));
-		self.within(index, self.scope, f);
+		let transform = group.transform.0;
+		let node = Node::Group(group);
+		self.measure(&node);
+		let (index, _) = self.scene.push_child(self.parent, node);
+		self.within(index, self.scope, transform, f);
 	}
 
 	/// Draw through `transform`. Short for a [`group`](Self::group) with
@@ -234,7 +310,19 @@ impl<'s> Builder<'s> {
 		key.hash(&mut hasher);
 		let id = self.identity(Location::caller(), Some(hasher.finish()));
 		let (index, _) = self.scene.push_child(self.parent, Node::Group(Group::new()));
-		self.within(index, id, f);
+		if !self.track || self.in_cached > 0 {
+			// Measured as part of the enclosing cached group.
+			if let Some(unit) = self.units.last_mut().filter(|_| self.track) {
+				id.hash(&mut unit.hasher);
+			}
+			self.within(index, id, kurbo::Affine::IDENTITY, f);
+			return;
+		}
+		self.units.push(Unit::new(id, self.transform));
+		self.within(index, id, kurbo::Affine::IDENTITY, f);
+		let unit = self.units.pop().expect("pushed above");
+		let (output, bounds) = (unit.hasher.finish(), unit.bounds);
+		self.record(unit.id, output, bounds, unit.start);
 	}
 
 	/// Draw `f(builder, deps)` as a group that is reused, not rebuilt,
@@ -262,13 +350,24 @@ impl<'s> Builder<'s> {
 			&& self.scene.arena.get(entry.index, entry.generation).is_some()
 		{
 			entry.used = builds;
-			let index = entry.index;
+			let (index, output, bounds) = (entry.index, entry.output, entry.bounds);
 			self.reuse(index);
+			self.place_cached(id, output, bounds);
 			return;
 		}
 
 		let (index, generation) = self.scene.push_child(self.parent, Node::Group(Group::new()));
-		self.within(index, id, |g| f(g, deps));
+		let (output, bounds) = if self.track {
+			self.units.push(Unit::new(id, self.transform));
+			self.in_cached += 1;
+			self.within(index, id, kurbo::Affine::IDENTITY, |g| f(g, deps));
+			self.in_cached -= 1;
+			let unit = self.units.pop().expect("pushed above");
+			(unit.hasher.finish(), unit.bounds)
+		} else {
+			self.within(index, id, kurbo::Affine::IDENTITY, |g| f(g, deps));
+			(0, None)
+		};
 		self.state.cache.insert(
 			id,
 			CacheEntry {
@@ -276,8 +375,11 @@ impl<'s> Builder<'s> {
 				generation,
 				deps: deps_hash,
 				used: builds,
+				output,
+				bounds,
 			},
 		);
+		self.place_cached(id, output, bounds);
 	}
 
 	/// The fonts [`text`](Self::text) uses, if the scene has any.
@@ -285,12 +387,88 @@ impl<'s> Builder<'s> {
 		self.scene.fonts.as_ref()
 	}
 
-	/// Draw into `group` with identity `scope`, then come back out.
-	fn within(&mut self, group: u32, scope: u64, f: impl FnOnce(&mut Self)) {
-		let saved = (self.parent, self.scope);
+	/// Draw into `group` (whose transform is `transform`) with identity
+	/// `scope`, then come back out.
+	fn within(&mut self, group: u32, scope: u64, transform: kurbo::Affine, f: impl FnOnce(&mut Self)) {
+		let saved = (self.parent, self.scope, self.transform);
+		let unit = self.units.len() - 1;
+		let saved_rel = self.units[unit].rel;
 		(self.parent, self.scope) = (group, scope);
+		self.transform *= transform;
+		self.units[unit].rel *= transform;
 		f(self);
-		(self.parent, self.scope) = saved;
+		self.units[unit].rel = saved_rel;
+		(self.parent, self.scope, self.transform) = saved;
+	}
+
+	/// Add a node's look and bounds to the innermost unit.
+	fn measure(&mut self, node: &Node) {
+		if !self.track {
+			return;
+		}
+		let unit = self.units.last_mut().expect("the loose unit is always there");
+		hash_affine(unit.rel, &mut unit.hasher);
+		node.hash_into(&mut unit.hasher);
+		let bounds = node.leaf_bounds(unit.rel);
+		unit.grow(bounds);
+	}
+
+	/// A cached group drew `output` within `bounds` (its own coordinates):
+	/// record it, or add it to the enclosing cached group.
+	fn place_cached(&mut self, id: u64, output: u64, bounds: Option<Rect>) {
+		if !self.track {
+			return;
+		}
+		if self.in_cached > 0 {
+			let unit = self.units.last_mut().expect("inside a cached unit");
+			output.hash(&mut unit.hasher);
+			hash_affine(unit.rel, &mut unit.hasher);
+			let bounds = bounds.map(|b| unit.rel.transform_rect_bbox(b));
+			unit.grow(bounds);
+		} else {
+			self.record(id, output, bounds, self.transform);
+		}
+	}
+
+	/// Keep what group `id` drew, placed by `start` in the layer.
+	fn record(&mut self, id: u64, output: u64, bounds: Option<Rect>, start: kurbo::Affine) {
+		let mut hasher = DefaultHasher::new();
+		output.hash(&mut hasher);
+		hash_affine(start, &mut hasher);
+		let record = Record {
+			hash: hasher.finish(),
+			bounds: bounds.map(|b| start.transform_rect_bbox(b)),
+		};
+		self.records.insert(id, record);
+	}
+
+	/// Compare this build's records with the last build's and log what
+	/// differs as damage.
+	fn log_damage(&mut self) {
+		let loose = self.units.pop().expect("the loose unit is always there");
+		let (output, bounds) = (loose.hasher.finish(), loose.bounds);
+		self.record(LOOSE, output, bounds, kurbo::Affine::IDENTITY);
+		let old = std::mem::replace(&mut self.state.records, std::mem::take(&mut self.records));
+		let new = &self.state.records;
+		let mut damage = Vec::new();
+		for (id, record) in new {
+			match old.get(id) {
+				Some(previous) if previous == record => {}
+				Some(previous) => damage.extend([previous.bounds, record.bounds].into_iter().flatten()),
+				None => damage.extend(record.bounds),
+			}
+		}
+		for (id, previous) in &old {
+			if !new.contains_key(id) {
+				damage.extend(previous.bounds);
+			}
+		}
+		// Layer coordinates to scene; nothing shows under a hidden group.
+		if let Some(transform) = self.scene.content_transform(self.layer) {
+			for rect in damage {
+				self.scene.log_rect(transform.transform_rect_bbox(rect));
+			}
+		}
 	}
 
 	/// The identity of a `keyed`/`cached` group drawn from `location`.
@@ -328,6 +506,11 @@ impl<'s> Builder<'s> {
 
 impl Drop for Builder<'_> {
 	fn drop(&mut self) {
+		if self.track {
+			self.log_damage();
+		} else {
+			self.state.records.clear();
+		}
 		for index in std::mem::take(&mut self.old) {
 			self.scene.free_subtree(index);
 		}

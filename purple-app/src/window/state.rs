@@ -96,6 +96,8 @@ impl WindowState {
 		let present_source = presenter.bind_group(gpu.device(), canvas.texture().view(), &present_size);
 		let present_texture = canvas.texture().id();
 		window.request_redraw();
+		let mut scene = gpu.create_scene();
+		scene.set_damage_tracking(tracks_damage(redraw));
 
 		Self {
 			id,
@@ -111,7 +113,7 @@ impl WindowState {
 			present_source,
 			present_texture,
 			canvas,
-			scene: gpu.create_scene(),
+			scene,
 			rendered: None,
 			input: Input::default(),
 			vars: Vars::new(id.0),
@@ -472,11 +474,18 @@ impl WindowState {
 			}
 			Setting::Redraw(redraw) => {
 				self.redraw = redraw;
+				self.scene.set_damage_tracking(tracks_damage(redraw));
 				self.next_frame_at = None;
 			}
 		}
 		self.window.request_redraw();
 	}
+}
+
+/// Windows that draw every frame redraw everything anyway, so their scenes
+/// skip the bookkeeping; the others redraw only what changed.
+fn tracks_damage(redraw: Redraw) -> bool {
+	redraw != Redraw::Continuous
 }
 
 /// See [`WindowState::rendered`].

@@ -1,6 +1,9 @@
 //! What a scene is made of.
 
-use vello_gpu::kurbo::{BezPath, Rect, Shape, Stroke};
+use std::fmt::Write as _;
+use std::hash::{Hash, Hasher};
+
+use vello_gpu::kurbo::{self, BezPath, Join, PathEl, Rect, Shape, Stroke};
 use vello_gpu::peniko::BlendMode;
 
 use crate::color::{ImageOptions, Paint};
@@ -219,6 +222,126 @@ impl Image {
 		self.transform = transform;
 		self
 	}
+}
+
+impl Node {
+	/// The leaf's bounding box through `transform` (which maps the node's
+	/// parent coordinates to the target space), padded for strokes and
+	/// glyph overhang. `None` for groups: their bounds come from their
+	/// children.
+	pub(crate) fn leaf_bounds(&self, transform: kurbo::Affine) -> Option<Rect> {
+		let (local, own) = match self {
+			Node::Group(_) => return None,
+			Node::Path(path) => {
+				let bounds = match &path.geometry {
+					Geometry::Rect(rect) => *rect,
+					Geometry::Path(p) => p.bounding_box(),
+				};
+				let pad = match &path.style {
+					PathStyle::Fill => 0.0,
+					PathStyle::Stroke(stroke) => {
+						let miter = if stroke.join == Join::Miter { stroke.miter_limit.max(1.0) } else { 1.0 };
+						stroke.width * 0.5 * miter
+					}
+				};
+				(bounds.inflate(pad, pad), path.transform)
+			}
+			Node::Text(text) => {
+				let size = text.layout.size();
+				// Glyphs can reach past the layout box (italics, accents).
+				let pad = size.height.max(1.0) * 0.25;
+				(Rect::new(0.0, 0.0, size.width, size.height).inflate(pad, pad), text.transform)
+			}
+			Node::Image(image) => (
+				Rect::new(0.0, 0.0, image.texture.width() as f64, image.texture.height() as f64),
+				image.transform,
+			),
+		};
+		Some((transform * own.0).transform_rect_bbox(local))
+	}
+
+	/// Feed what the node draws to `state`, to tell whether an immediate
+	/// layer drew the same thing as last build. Text compares by layout
+	/// (cached layouts are shared), images by texture, not by pixels.
+	pub(crate) fn hash_into(&self, state: &mut impl Hasher) {
+		std::mem::discriminant(self).hash(state);
+		match self {
+			Node::Group(group) => {
+				hash_affine(group.transform.0, state);
+				group.opacity.to_bits().hash(state);
+				group.visible.hash(state);
+				hash_debug(&group.blend, state);
+				if let Some(clip) = &group.clip {
+					hash_path(clip, state);
+				}
+			}
+			Node::Path(path) => {
+				hash_affine(path.transform.0, state);
+				match &path.geometry {
+					Geometry::Rect(r) => [r.x0, r.y0, r.x1, r.y1].map(f64::to_bits).hash(state),
+					Geometry::Path(p) => hash_path(p, state),
+				}
+				match &path.paint {
+					Paint::Solid(color) => color.hash(state),
+					Paint::Gradient(gradient) => hash_debug(gradient, state),
+				}
+				match &path.style {
+					PathStyle::Fill => 0u8.hash(state),
+					PathStyle::Stroke(stroke) => {
+						stroke.width.to_bits().hash(state);
+						stroke.miter_limit.to_bits().hash(state);
+						stroke.dash_offset.to_bits().hash(state);
+						for dash in stroke.dash_pattern.iter() {
+							dash.to_bits().hash(state);
+						}
+						hash_debug(&(stroke.join, stroke.start_cap, stroke.end_cap), state);
+					}
+				}
+			}
+			Node::Text(text) => {
+				hash_affine(text.transform.0, state);
+				(std::sync::Arc::as_ptr(&text.layout.layout) as usize).hash(state);
+			}
+			Node::Image(image) => {
+				hash_affine(image.transform.0, state);
+				image.texture.id().0.hash(state);
+				(image.texture.width(), image.texture.height()).hash(state);
+				image.options.alpha.to_bits().hash(state);
+				hash_debug(&image.options.quality, state);
+			}
+		}
+	}
+}
+
+pub(crate) fn hash_affine(affine: kurbo::Affine, state: &mut impl Hasher) {
+	affine.as_coeffs().map(f64::to_bits).hash(state);
+}
+
+fn hash_path(path: &BezPath, state: &mut impl Hasher) {
+	for el in path.elements() {
+		let points: &[kurbo::Point] = match el {
+			PathEl::MoveTo(p) | PathEl::LineTo(p) => &[*p],
+			PathEl::QuadTo(a, b) => &[*a, *b],
+			PathEl::CurveTo(a, b, c) => &[*a, *b, *c],
+			PathEl::ClosePath => &[],
+		};
+		std::mem::discriminant(el).hash(state);
+		for p in points {
+			(p.x.to_bits(), p.y.to_bits()).hash(state);
+		}
+	}
+}
+
+/// For types without `Hash` (gradients, blend modes): their debug text.
+fn hash_debug(value: &impl std::fmt::Debug, state: &mut impl Hasher) {
+	struct Feed<'a, H: Hasher>(&'a mut H);
+	impl<H: Hasher> std::fmt::Write for Feed<'_, H> {
+		fn write_str(&mut self, s: &str) -> std::fmt::Result {
+			self.0.write(s.as_bytes());
+			Ok(())
+		}
+	}
+	let _ = write!(Feed(state), "{value:?}");
 }
 
 /// The kinds a [`NodeId`](super::NodeId) can name: [`Group`], [`Path`],
