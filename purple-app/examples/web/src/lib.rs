@@ -42,8 +42,8 @@ pub fn start(app: &AppContext) -> purple::Result<()> {
 	)?;
 	// WebGL2 can only show one canvas; opening the second then fails
 	// right here, and the page shows just the first.
-	let second = app.create_window(WindowConfig::new().with_canvas_id("second").with_size(240, 240), |w| {
-		let frames = w.var(0u64);
+	// Its state is just a frame count.
+	let second = app.create_window(WindowConfig::new().with_canvas_id("second").with_size(240, 240), |w: &mut WindowSetup<u64>| {
 		w.canvas.set_background(Color::rgb(28, 20, 44));
 		let arc = w.scene.add(
 			w.scene.root(),
@@ -56,12 +56,13 @@ pub fn start(app: &AppContext) -> purple::Result<()> {
 			w.scene.root(),
 			Text::new(w.gpu().fonts(), "second canvas", &style).with_transform(Affine::IDENTITY.translate(0, 205)),
 		);
-		w.on.frame += move |ctx| {
-			ctx[frames] += 1;
-			let spin = ctx[frames] as f64 * 0.04;
+		w.on.frame += move |frames, ctx| {
+			*frames += 1;
+			let spin = *frames as f64 * 0.04;
 			let segment = circle_segment(120.0, 110.0, 80.0, 45.0, spin, 4.2);
 			ctx.scene[arc].set_shape(&segment);
 		};
+		0
 	});
 	if let Err(e) = second {
 		web_sys::console::log_1(&format!("purple: second canvas stays empty: {e}").into());
@@ -69,39 +70,49 @@ pub fn start(app: &AppContext) -> purple::Result<()> {
 	Ok(())
 }
 
-fn demo(w: &mut WindowSetup, backend: &'static str) {
+/// The demo window's state.
+struct Demo {
+	layer: Layer,
+	ball: Point,
+	vel: Vec2,
+	time: f64,
+	clicks: u32,
+}
+
+fn demo(w: &mut WindowSetup<Demo>, backend: &'static str) -> Demo {
 	let greyscale = Effect::new(w.gpu(), GREYSCALE).unwrap();
 	let mut pixels = PixelBuffer::new(64, 64);
 	let texture = w.gpu().create_texture(64, 64).unwrap();
-	let grey = w.var(false);
-	let ball = w.var(Point::new(200, 200));
-	let vel = w.var(Vec2::new(220, 160));
-	let time = w.var(0.0f64);
-	let clicks = w.var(0u32);
 
-	w.on.key_down += move |ctx, key| {
+	// G toggles a greyscale effect on the drawing's group.
+	w.on.key_down += move |s, ctx, key| {
 		if key.key == Key::KeyG && !key.repeat {
-			ctx[grey] = !ctx[grey];
+			let effects = &mut ctx.scene[s.layer].effects;
+			if effects.is_empty() {
+				effects.push(LayerEffect::new(&greyscale, &()));
+			} else {
+				effects.clear();
+			}
 		}
 	};
-	w.on.mouse_down += move |ctx, button| {
+	w.on.mouse_down += |s, _, button| {
 		if button == MouseButton::Left {
-			ctx[clicks] += 1;
+			s.clicks += 1;
 		}
 	};
 
 	let layer = w.scene.immediate(w.scene.root());
 	w.canvas.set_background(Color::rgb(24, 16, 38));
-	w.on.frame += move |ctx| {
+	w.on.frame += move |s, ctx| {
 		let dt = ctx.delta().min(0.1);
-		ctx[time] += dt;
+		s.time += dt;
 		let size = ctx.size().to_f64();
 
 		// Ball bounces, or follows the mouse while it's over the canvas.
 		match ctx.input.mouse() {
-			Some(mouse) => ctx[ball] = mouse,
+			Some(mouse) => s.ball = mouse,
 			None => {
-				let (b, v) = ctx.vars.get2_mut(ball, vel);
+				let (b, v) = (&mut s.ball, &mut s.vel);
 				*b += *v * dt;
 				if b.x < 30.0 || b.x > size.width - 30.0 {
 					v.x = -v.x;
@@ -113,7 +124,7 @@ fn demo(w: &mut WindowSetup, backend: &'static str) {
 		}
 
 		// CPU pixels, uploaded every frame.
-		let t = ctx[time] as f32;
+		let t = s.time as f32;
 		for y in 0..64 {
 			for x in 0..64 {
 				let v = ((x as f32 / 6.0 + t).sin() + (y as f32 / 5.0 - t).cos()) * 0.25 + 0.5;
@@ -133,12 +144,12 @@ fn demo(w: &mut WindowSetup, backend: &'static str) {
 			ctx.size().width,
 			ctx.size().height,
 			ctx.scale_factor(),
-			ctx[clicks]
+			s.clicks
 		);
-		let b = ctx[ball];
+		let b = s.ball;
 		let id = Affine::IDENTITY;
 		// An immediate layer: it all moves or follows the size.
-		let mut g = ctx.scene.draw(layer);
+		let mut g = ctx.scene.draw(s.layer);
 		g.fill(
 			&rounded_rect(16.0, 16.0, size.width - 32.0, 96.0, 14.0),
 			Color::rgb(80, 44, 140),
@@ -165,12 +176,12 @@ fn demo(w: &mut WindowSetup, backend: &'static str) {
 			&Stroke::new(3.0),
 		);
 		g.fill(&circle(b.x, b.y, 30.0), Color::rgb(255, 80, 140));
-		drop(g);
-		if ctx.vars[grey] {
-			// Effects run on pixels: render first, then the window shows the
-			// canvas as the effect left it.
-			ctx.canvas.render(ctx.scene).unwrap();
-			ctx.canvas.apply_effect(&greyscale, &[]).unwrap();
-		}
 	};
+	Demo {
+		layer,
+		ball: Point::new(200, 200),
+		vel: Vec2::new(220, 160),
+		time: 0.0,
+		clicks: 0,
+	}
 }

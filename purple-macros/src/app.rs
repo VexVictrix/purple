@@ -131,12 +131,12 @@ pub(crate) fn expand_application(attr: TokenStream, item: TokenStream) -> TokenS
 		Err(_) => {
 			let err = error(
 				Span::call_site(),
-				"#[purple::application] goes on a window initializer: `fn game(w: &mut WindowSetup) { … }`",
+				"#[purple::application] goes on a window initializer: `fn game(w: &mut WindowSetup<Game>) -> Game { … }`",
 			);
 			return quote!(#item #err);
 		}
 	};
-	if let Some(err) = check_signature(&func, "application", "w: &mut WindowSetup") {
+	if let Some(err) = check_signature(&func, "application", "w: &mut WindowSetup<State>") {
 		return quote!(#item #err);
 	}
 	let name = func.sig.ident.clone();
@@ -148,11 +148,9 @@ pub(crate) fn expand_application(attr: TokenStream, item: TokenStream) -> TokenS
 		return quote!(#item #err);
 	}
 
-	// The initializer gets the `#[purple::window]` rewrite and stays an
-	// ordinary function, usable elsewhere too.
-	let initializer = crate::window::expand(TokenStream::new(), item);
+	// The initializer stays an ordinary function, usable elsewhere too.
 	quote! {
-		#initializer
+		#func
 
 		fn main() {
 			#purple::__private::run(
@@ -236,9 +234,9 @@ mod tests {
 	fn application_calls_the_config_function_and_opens_one_window() {
 		let out = app_str(
 			"window_conf",
-			"fn game(w: &mut WindowSetup) { let mut hits = 0; w.on.frame += |ctx| hits += 1; }",
+			"fn game(w: &mut WindowSetup<Game>) -> Game { w.on.frame += |s, ctx| s.hits += 1; Game { hits: 0 } }",
 		);
-		assert!(out.contains("let hits = w . var (0)"), "window rewrite applied: {out}");
+		assert!(out.contains("fn game (w : & mut WindowSetup < Game >) -> Game"), "kept as is: {out}");
 		assert!(out.contains("fn main ()"), "{out}");
 		assert!(out.contains("app . create_window (window_conf () , game) ?"), "{out}");
 	}

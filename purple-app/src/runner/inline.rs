@@ -178,7 +178,7 @@ impl Runner {
 						window.apply(&state.gpu, setting);
 					}
 				}
-				Command::Send(id, envelope) => {
+				Command::Send(id, payload) => {
 					let (Some(window), Some(state)) = (self.windows.get_mut(&id), self.state.as_mut()) else {
 						continue;
 					};
@@ -186,7 +186,7 @@ impl Runner {
 						event_loop: Some(event_loop),
 						state,
 					};
-					if (envelope.deliver)(window, &app, envelope.payload) {
+					if window.deliver(&app, payload) {
 						self.close(id);
 					}
 				}

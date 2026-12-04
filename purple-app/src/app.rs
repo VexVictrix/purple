@@ -12,6 +12,7 @@ use crate::math::Dimensions;
 use crate::runner::Runner;
 #[cfg(not(threaded))]
 use crate::window::native::NativeWindow;
+#[cfg(not(threaded))]
 use crate::window::state::WindowState;
 use crate::{Error, Redraw, Result, WindowConfig, WindowId, WindowRef, WindowSetup};
 
@@ -71,7 +72,7 @@ pub(crate) type InitFn = Box<dyn FnOnce(&AppContext)>;
 /// is a shared view of it handed to each callback; the queues use interior
 /// mutability, so callbacks only need `&AppContext`. That keeps
 /// `ctx.app()` and `ctx.window()` from borrowing the whole context: their
-/// arguments can read `ctx.vars` (e.g. `ctx.window().send(Score(ctx[hits]))`).
+/// arguments can read the context (e.g. `ctx.window().send(Size(ctx.size()))`).
 /// No `RefCell` borrow is held while user code runs.
 pub(crate) struct AppState {
 	pub(crate) gpu: Gpu,
@@ -135,18 +136,12 @@ pub(crate) enum Command {
 	Close(WindowId),
 	Exit,
 	Set(WindowId, Setting),
-	Send(WindowId, Envelope),
+	Send(WindowId, Payload),
 }
 
-/// A message on its way to a window. `deliver` knows the message's type,
-/// so the window can fire the matching event.
-pub(crate) struct Envelope {
-	pub(crate) payload: Payload,
-	pub(crate) deliver: fn(&mut WindowState, &AppContext, Payload) -> bool,
-}
-
-/// A message's value, type-erased. `Send` where windows have their own
-/// threads, since messages cross them there.
+/// A message's value, type-erased (the window fires the event for its
+/// type). `Send` where windows have their own threads, since messages
+/// cross them there.
 #[cfg(threaded)]
 pub(crate) type Payload = Box<dyn std::any::Any + Send>;
 #[cfg(not(threaded))]
@@ -180,24 +175,26 @@ impl AppContext<'_> {
 
 	/// Open a window now and run `init` to set it up. The window, its
 	/// surface and canvas exist when `init` runs; its first frame comes after
-	/// the current callback.
+	/// the current callback. `init` adds listeners and returns the window's
+	/// state, which every listener gets as `&mut S` (see [`WindowSetup`]).
 	///
 	/// ```ignore
-	/// app.create_window(config, |w| {
-	///     let hits = w.var(0u32);
-	///     w.on.mouse_down += move |ctx, _| ctx[hits] += 1;
-	///     w.on.frame += move |ctx| { /* change ctx.scene */ };
+	/// app.create_window(config, |w: &mut WindowSetup<Hits>| {
+	///     w.on.mouse_down += |s, ctx, _| s.count += 1;
+	///     w.on.frame += |s, ctx| { /* change ctx.scene */ };
+	///     Hits { count: 0 }
 	/// })?;
 	/// ```
 	///
 	/// Returns an error if the window can't be opened, or if `init` panics.
 	/// `init` must be `Send` where windows run on their own threads (see
-	/// [`MaybeSend`]); what it creates, like vars and listeners, needn't be.
-	pub fn create_window(
+	/// [`MaybeSend`]); what it creates, like the state and listeners, needn't be.
+	pub fn create_window<S: 'static>(
 		&self,
 		config: WindowConfig,
-		init: impl FnOnce(&mut WindowSetup) + MaybeSend + 'static,
+		init: impl FnOnce(&mut WindowSetup<'_, S>) -> S + MaybeSend + 'static,
 	) -> Result<WindowId> {
+		let init = crate::state::erase(init);
 		#[cfg(threaded)]
 		return crate::runner::threaded::create_window(self, config, Box::new(init));
 		#[cfg(not(threaded))]

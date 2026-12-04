@@ -10,7 +10,7 @@ default = ["threads", "default-font", "macros"]
 # Run each window on its own thread (native only; ignored on the web).
 # Window initializers must then be `Send`.
 threads = []
-# Procedural macros: #[purple_app::window] and friends, plus #[derive(ShaderParams)].
+# Procedural macros: #[purple_app::main], #[purple_app::application], #[derive(ShaderParams)].
 macros = ["dep:purple-macros", "purple-gfx/macros"]
 # Forwarded to purple-gfx.
 default-font = ["purple-gfx/default-font"]

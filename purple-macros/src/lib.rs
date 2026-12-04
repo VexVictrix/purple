@@ -1,42 +1,12 @@
 //! Procedural macros for purple. Use them through purple (its default
-//! `macros` feature re-exports them): `#[purple::window]`, `#[purple::main]`,
+//! `macros` feature re-exports them): `#[purple::main]`,
 //! `#[purple::application]` and `#[derive(ShaderParams)]`.
 
 mod app;
 mod params;
 mod paths;
-mod window;
 
 use proc_macro::TokenStream;
-
-/// Lets a window initializer's listeners share plain `let mut` locals.
-///
-/// ```ignore
-/// #[purple::window]
-/// fn game(w: &mut WindowSetup) {
-///     let mut hits = 0;
-///     w.on.mouse_down += |ctx, _| hits += 1;
-///     w.on.frame += |ctx| { /* read `hits` here */ };
-/// }
-/// ```
-///
-/// Every top-level `let mut name = value;` that a listener uses becomes a
-/// window variable (`let name = w.var(value);`), and uses of `name` become
-/// `w.vars[name]` in the initializer and `ctx.vars[name]` in listeners (with
-/// `ctx` being the listener's first parameter, whatever it is called). Types
-/// are inferred as usual.
-///
-/// A *listener* is a closure written directly after `… .on.<event> +=` (or
-/// `*… .on.message::<T>() +=`), or passed to `.add(…)` on such an event.
-/// Using window state in any other closure is an error.
-///
-/// Uses inside `println!`, `format!` and the other standard formatting
-/// macros are rewritten too, including `"{name}"` in the format string.
-/// Inside other macros purple can't see uses, and reports an error.
-#[proc_macro_attribute]
-pub fn window(attr: TokenStream, item: TokenStream) -> TokenStream {
-	window::expand(attr.into(), item.into()).into()
-}
 
 /// The app's entry point, on native and the web.
 ///
@@ -69,17 +39,19 @@ pub fn main(attr: TokenStream, item: TokenStream) -> TokenStream {
 ///     WindowConfig::new().with_title("Game").with_size(800, 600)
 /// }
 ///
+/// struct Game { hits: u32 }
+///
 /// #[purple::application(window_conf)]
-/// fn game(w: &mut WindowSetup) {
-///     let mut hits = 0;
-///     w.on.mouse_down += |ctx, _| hits += 1;
-///     w.on.frame += |ctx| { /* … */ };
+/// fn game(w: &mut WindowSetup<Game>) -> Game {
+///     w.on.mouse_down += |s, ctx, _| s.hits += 1;
+///     w.on.frame += |s, ctx| { /* … */ };
+///     Game { hits: 0 }
 /// }
 /// ```
 ///
-/// The initializer gets the [`macro@window`] rewrite and stays an ordinary
-/// function; a `main` is generated that opens one window with it (more can
-/// be opened from it with `w.app().create_window(…)`).
+/// The initializer stays an ordinary function; a `main` is generated that
+/// opens one window with it (more can be opened from it with
+/// `w.app().create_window(…)`).
 ///
 /// The argument says how the window is configured, like macroquad's
 /// `#[macroquad::main]`: a function returning a `WindowConfig`

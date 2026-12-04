@@ -1,4 +1,4 @@
-//! One window: its surface, scene, backbuffer canvas, input, vars and events.
+//! One window: its surface, scene, backbuffer canvas, input, state and events.
 //!
 //! Resize rules (each one fixed a real bug, keep them):
 //! - A `Resized` event reconfigures the surface and resizes the canvas right
@@ -24,8 +24,6 @@ use super::present::Presenter;
 use super::size::WindowSize;
 use crate::app::{Payload, Setting};
 use crate::canvas::Canvas;
-use crate::events::WindowEvents;
-use crate::events::listeners::Listen;
 use crate::gpu::Gpu;
 use crate::input::types::WindowInput;
 use crate::color::Color;
@@ -33,7 +31,8 @@ use crate::math::{Affine, Dimensions};
 use crate::scene::Scene;
 use crate::pacing::{self, Instant, PacingState, Redraw, Wake};
 use crate::window::CallbackFlags;
-use crate::{AppContext, Event, Input, Vars, WindowContext, WindowId, WindowSetup};
+use crate::state::{self, Fire, Listeners, Parts, Setup};
+use crate::{AppContext, Input, WindowId};
 use crate::{Error, Result};
 
 pub(crate) struct WindowState {
@@ -64,8 +63,8 @@ pub(crate) struct WindowState {
 	/// still matches, the canvas shows the scene as it is now.
 	rendered: Option<Rendered>,
 	input: Input,
-	vars: Vars,
-	on: WindowEvents,
+	/// The window's state and events (see [`crate::state`]).
+	listeners: Box<dyn Listeners>,
 	redraw: Redraw,
 	last_frame: Instant,
 	/// The platform says the window can't be seen (`WindowEvent::Occluded`).
@@ -116,8 +115,7 @@ impl WindowState {
 			scene,
 			rendered: None,
 			input: Input::default(),
-			vars: Vars::new(id.0),
-			on: WindowEvents::default(),
+			listeners: state::empty(),
 			redraw,
 			last_frame: Instant::now(),
 			occluded: false,
@@ -131,25 +129,30 @@ impl WindowState {
 		self.next_frame_at
 	}
 
-	/// Run the window's initializer: it creates vars and adds listeners.
-	/// A panic in it is returned as an error (the window is then dropped).
-	pub(crate) fn initialize(&mut self, app: &AppContext, init: impl FnOnce(&mut WindowSetup)) -> Result<()> {
-		let mut setup = WindowSetup {
+	/// Run the window's initializer (made with [`state::erase`]): it adds
+	/// listeners and returns the window's state. A panic in it is returned
+	/// as an error (the window is then dropped).
+	pub(crate) fn initialize(
+		&mut self,
+		app: &AppContext,
+		init: impl FnOnce(Setup<'_>) -> Box<dyn Listeners>,
+	) -> Result<()> {
+		let setup = Setup {
 			scene: &mut self.scene,
 			canvas: &mut self.canvas,
-			on: &mut self.on,
-			vars: &mut self.vars,
 			app: *app,
 			id: self.id,
 			window: &self.window,
 		};
-		panic::catch_unwind(AssertUnwindSafe(|| init(&mut setup))).map_err(|payload| {
+		let listeners = panic::catch_unwind(AssertUnwindSafe(|| init(setup))).map_err(|payload| {
 			Error::Window(format!(
 				"window {:?}: its initializer panicked: {}",
 				self.id,
 				panic_message(&*payload)
 			))
-		})
+		})?;
+		self.listeners = listeners;
+		Ok(())
 	}
 
 	/// Handle one input. Returns `true` if the window should close.
@@ -185,7 +188,7 @@ impl WindowState {
 				}
 			}
 			WindowInput::CloseRequested => {
-				self.fire(app, 0.0, flags, |on| &mut on.close_requested, |l, ctx| l(ctx));
+				self.fire(app, 0.0, flags, Fire::CloseRequested);
 				flags.close |= !flags.keep_open;
 			}
 			WindowInput::Occluded(occluded) => {
@@ -198,37 +201,37 @@ impl WindowState {
 			}
 			WindowInput::Focused(focused) => {
 				self.input.focus(focused);
-				self.fire(app, 0.0, flags, |on| &mut on.focus, |l, ctx| l(ctx, focused));
+				self.fire(app, 0.0, flags, Fire::Focus(focused));
 			}
 			WindowInput::CursorMoved(position) => {
 				self.input.cursor_moved(position);
-				self.fire(app, 0.0, flags, |on| &mut on.mouse_moved, |l, ctx| l(ctx, position));
+				self.fire(app, 0.0, flags, Fire::MouseMoved(position));
 			}
 			WindowInput::CursorLeft => {
 				self.input.cursor_left();
-				self.fire(app, 0.0, flags, |on| &mut on.mouse_left, |l, ctx| l(ctx));
+				self.fire(app, 0.0, flags, Fire::MouseLeft);
 			}
 			WindowInput::Mouse { button, pressed } => {
 				self.input.mouse_input(button, pressed);
 				if pressed {
-					self.fire(app, 0.0, flags, |on| &mut on.mouse_down, |l, ctx| l(ctx, button));
+					self.fire(app, 0.0, flags, Fire::MouseDown(button));
 				} else {
-					self.fire(app, 0.0, flags, |on| &mut on.mouse_up, |l, ctx| l(ctx, button));
+					self.fire(app, 0.0, flags, Fire::MouseUp(button));
 				}
 			}
 			WindowInput::Scroll(delta) => {
 				self.input.scroll(delta);
-				self.fire(app, 0.0, flags, |on| &mut on.scroll, |l, ctx| l(ctx, delta));
+				self.fire(app, 0.0, flags, Fire::Scroll(delta));
 			}
 			WindowInput::Key(key) => {
 				self.input.keyboard(key.clone());
 				if key.pressed {
-					self.fire(app, 0.0, flags, |on| &mut on.key_down, |l, ctx| l(ctx, &key));
+					self.fire(app, 0.0, flags, Fire::KeyDown(&key));
 					if let Some(text) = &key.text {
-						self.fire(app, 0.0, flags, |on| &mut on.text, |l, ctx| l(ctx, text));
+						self.fire(app, 0.0, flags, Fire::Text(text));
 					}
 				} else {
-					self.fire(app, 0.0, flags, |on| &mut on.key_up, |l, ctx| l(ctx, &key));
+					self.fire(app, 0.0, flags, Fire::KeyUp(&key));
 				}
 			}
 			WindowInput::Modifiers(modifiers) => self.input.set_modifiers(modifiers),
@@ -263,7 +266,7 @@ impl WindowState {
 		}
 
 		let delta = self.last_frame.elapsed().as_secs_f64();
-		self.fire(app, delta, flags, |on| &mut on.resized, |l, ctx| l(ctx));
+		self.fire(app, delta, flags, Fire::Resized);
 		self.window.request_redraw();
 	}
 
@@ -273,7 +276,7 @@ impl WindowState {
 		let delta = now.duration_since(self.last_frame).as_secs_f64();
 		self.last_frame = now;
 		let draws = self.canvas.draw_count();
-		self.fire(app, delta, flags, |on| &mut on.frame, |l, ctx| l(ctx));
+		self.fire(app, delta, flags, Fire::Frame);
 		self.input.end_frame();
 		if flags.close {
 			return;
@@ -391,48 +394,29 @@ impl WindowState {
 		true
 	}
 
-	/// Fire the `message::<T>()` event with a message sent to this window.
-	/// Returns `true` if the window should close.
-	pub(crate) fn deliver<T: 'static>(&mut self, app: &AppContext, payload: Payload) -> bool {
-		let message = payload
-			.downcast::<T>()
-			.expect("an envelope's deliver function matches its payload's type");
+	/// Fire the `message::<T>()` event for a message sent to this window
+	/// (`T` being the payload's type). Returns `true` if the window should close.
+	pub(crate) fn deliver(&mut self, app: &AppContext, payload: Payload) -> bool {
 		let mut flags = CallbackFlags::default();
-		self.fire(
-			app,
-			0.0,
-			&mut flags,
-			|on| &mut on.message::<T>().0,
-			|l, ctx| l(ctx, &message),
-		);
+		let message: &dyn Any = &*payload;
+		self.fire(app, 0.0, &mut flags, Fire::Message(message));
 		if self.redraw == Redraw::OnDemand && !flags.close {
 			self.window.request_redraw();
 		}
 		flags.close
 	}
 
-	/// Fire one of the window's events: call its listeners with a context.
-	/// The listeners are taken out of the event meanwhile, so they can add
-	/// or remove listeners (see [`Event`]).
+	/// Fire one of the window's events: call its listeners with the
+	/// window's state and a context.
 	///
 	/// If a listener panics, the panic is logged and the window closes after
 	/// this callback; other windows keep running. (Only where panics unwind:
 	/// not on the web, where a panic aborts.)
-	fn fire<F: ?Sized>(
-		&mut self,
-		app: &AppContext,
-		delta: f64,
-		flags: &mut CallbackFlags,
-		event: fn(&mut WindowEvents) -> &mut Event<F>,
-		mut call: impl FnMut(&mut F, &mut WindowContext) -> Listen,
-	) {
-		let mut firing = event(&mut self.on).take();
-		let mut ctx = WindowContext {
+	fn fire(&mut self, app: &AppContext, delta: f64, flags: &mut CallbackFlags, event: Fire<'_>) {
+		let parts = Parts {
 			scene: &mut self.scene,
 			canvas: &mut self.canvas,
 			input: &self.input,
-			vars: &mut self.vars,
-			on: &mut self.on,
 			app: *app,
 			id: self.id,
 			window: &self.window,
@@ -441,9 +425,8 @@ impl WindowState {
 			flags: &mut *flags,
 		};
 		// The window is closed right after a panic, so nothing observes the
-		// listeners, vars or canvas half-updated.
-		let result = panic::catch_unwind(AssertUnwindSafe(|| firing.fire(|listener| call(listener, &mut ctx))));
-		event(&mut self.on).restore(firing);
+		// listeners, state or canvas half-updated.
+		let result = self.listeners.fire(event, parts);
 		if let Err(payload) = result {
 			error!(
 				"purple: window {:?} closed: a listener panicked: {}",

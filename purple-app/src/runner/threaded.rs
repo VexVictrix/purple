@@ -3,9 +3,9 @@
 //! The winit event loop stays on the main thread: it creates each OS window
 //! and its surface, forwards the window's input to the window's thread, and
 //! routes commands and messages between threads. Each window thread owns its
-//! window's state (canvas with its own render core, input, vars, listeners)
-//! and runs a loop: receive input, settings and messages, fire listeners,
-//! pace frames. Window events stay on the window's thread, so vars and
+//! window (canvas with its own render core, input, state, listeners) and
+//! runs a loop: receive input, settings and messages, fire listeners, pace
+//! frames. Window events stay on the window's thread, so the state and
 //! listeners need no locks and no `Send`.
 //!
 //! Resizing: this thread is the authority on each window's size. It records
@@ -37,7 +37,7 @@ use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
 use winit::window::Window;
 
-use crate::app::{AppShared, AppState, Command, Envelope, Setting};
+use crate::app::{AppShared, AppState, Command, Payload, Setting};
 use crate::app::{InitFn, UserEvent};
 use crate::gpu::{Gpu, GpuOptions};
 use crate::input::convert;
@@ -46,17 +46,19 @@ use crate::pacing::Instant;
 use crate::window::native::NativeWindow;
 use crate::window::size::{self, WindowSize};
 use crate::window::state::WindowState;
-use crate::{AppContext, WindowConfig, WindowId, WindowSetup};
+use crate::state::{Listeners, Setup};
+use crate::{AppContext, WindowConfig, WindowId};
 use crate::{Error, Result};
 
-/// A window's initializer, on its way to the window's thread.
-pub(crate) type Init = Box<dyn FnOnce(&mut WindowSetup) + Send>;
+/// A window's initializer (made with [`state::erase`](crate::state::erase)),
+/// on its way to the window's thread.
+pub(crate) type Init = Box<dyn FnOnce(Setup<'_>) -> Box<dyn Listeners> + Send>;
 
 /// From the main thread to a window thread.
 enum ToWindow {
 	Input(WindowInput),
 	Set(Setting),
-	Message(Envelope),
+	Message(Payload),
 	Close,
 }
 
@@ -326,7 +328,7 @@ fn run_window(
 				window.apply(&gpu, setting);
 				false
 			}
-			ToWindow::Message(envelope) => (envelope.deliver)(&mut window, &app, envelope.payload),
+			ToWindow::Message(payload) => window.deliver(&app, payload),
 			ToWindow::Close => true,
 		};
 		flush(&state, &main);
@@ -477,7 +479,7 @@ impl Runner {
 						window.send(ToWindow::Set(setting));
 					}
 				}
-				Command::Send(id, envelope) => self.send(id, ToWindow::Message(envelope)),
+				Command::Send(id, payload) => self.send(id, ToWindow::Message(payload)),
 			}
 		}
 	}

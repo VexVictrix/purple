@@ -33,14 +33,15 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      # The macros' rewrite rules.
+      # What the macros expand to.
       - run: cargo test -p purple-macros
-      # Unit tests: pacing, input, event lists, vars, Shared, ...
-      - run: cargo test --workspace --exclude purple-web-example --all-features --lib
-      # ShaderParams layout on the CPU, and macro-written code type-checked
+      # Unit tests: pacing, input, event lists, scenes, damage, Shared, ...
+      # (the effect layer unit tests render, so they run in the GPU job).
+      - run: cargo test --workspace --exclude purple-web-example --all-features --lib -- --skip render::layers::tests
+      # ShaderParams layout on the CPU, and typed window state type-checked
       # against the real API (no window opens).
       - run: cargo test -p purple-gfx --all-features --test shader_params
-      - run: cargo test -p purple-app --all-features --test window_macro
+      - run: cargo test -p purple-app --all-features --test window_state
       - run: cargo test --workspace --exclude purple-web-example --all-features --doc
 
   gpu-and-windows:

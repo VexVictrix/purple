@@ -79,7 +79,7 @@ fn open_all(app: &AppContext, results: Shared<Results>, failed: Shared<bool>) ->
 
 	let panicker = app.create_window(small("smoke: panics"), |w| {
 		let mut frames = 0;
-		w.on.frame += move |_| {
+		w.on.frame += move |_, _| {
 			frames += 1;
 			if frames == 5 {
 				panic!("deliberate listener panic");
@@ -90,7 +90,7 @@ fn open_all(app: &AppContext, results: Shared<Results>, failed: Shared<bool>) ->
 	let r = results.clone();
 	let closer = app.create_window(small("smoke: closes itself"), move |w| {
 		let mut frames = 0;
-		w.on.frame += move |ctx| {
+		w.on.frame += move |_, ctx| {
 			frames += 1;
 			r.with(|r| r.closer_frames = frames);
 			if frames == 10 {
@@ -100,14 +100,14 @@ fn open_all(app: &AppContext, results: Shared<Results>, failed: Shared<bool>) ->
 	})?;
 
 	let echo = app.create_window(small("smoke: echo"), |w| {
-		*w.on.message::<Ping>() += |ctx, ping| {
+		*w.on.message::<Ping>() += |_, ctx, ping| {
 			ctx.app().window(ping.from).send(Pong);
 		};
 	})?;
 
 	let r = results.clone();
 	app.create_window(small("smoke: 20 fps").with_redraw(Redraw::TargetFps(20.0)), move |w| {
-		w.on.frame += move |ctx| {
+		w.on.frame += move |_, ctx| {
 			r.with(|r| r.target_fps_frames += 1);
 			ctx.canvas.set_background(Color::BLACK);
 		};
@@ -115,7 +115,7 @@ fn open_all(app: &AppContext, results: Shared<Results>, failed: Shared<bool>) ->
 
 	let r = results.clone();
 	app.create_window(small("smoke: on demand").with_redraw(Redraw::OnDemand), move |w| {
-		w.on.frame += move |ctx| {
+		w.on.frame += move |_, ctx| {
 			r.with(|r| r.on_demand_frames += 1);
 			ctx.canvas.set_background(Color::BLACK);
 		};
@@ -134,13 +134,11 @@ fn open_all(app: &AppContext, results: Shared<Results>, failed: Shared<bool>) ->
 }
 
 /// Resizes itself every frame and counts frames whose canvas doesn't match
-/// the window (the resize example's check).
-#[purple_app::window]
-fn resize_window(w: &mut WindowSetup, results: Shared<Results>) {
-	let mut t = 0.0f64;
+/// the window (the resize example's check). Its state: the time.
+fn resize_window(w: &mut WindowSetup<f64>, results: Shared<Results>) -> f64 {
 	let counter = results.clone(); // two listeners use it: each gets its own handle
-	w.on.resized += |_| counter.with(|r| r.resizes += 1);
-	w.on.frame += |ctx| {
+	w.on.resized += move |_, _| counter.with(|r| r.resizes += 1);
+	w.on.frame += move |t, ctx| {
 		let canvas = ctx.size();
 		let window = ctx.window_size();
 		results.with(|r| {
@@ -149,12 +147,13 @@ fn resize_window(w: &mut WindowSetup, results: Shared<Results>) {
 				r.mismatched_frames += 1;
 			}
 		});
-		t += ctx.delta().min(0.1);
-		let width = 400.0 + 200.0 * (t * 1.3).sin();
-		let height = 300.0 + 150.0 * (t * 1.9).cos();
+		*t += ctx.delta().min(0.1);
+		let width = 400.0 + 200.0 * (*t * 1.3).sin();
+		let height = 300.0 + 150.0 * (*t * 1.9).cos();
 		ctx.window().set_size(width as u32, height as u32);
 		ctx.canvas.set_background(Color::rgb(24, 16, 36));
 	};
+	0.0
 }
 
 #[derive(Clone, Copy)]
@@ -165,23 +164,23 @@ struct Handles {
 	echo: WindowId,
 }
 
-#[purple_app::window]
+/// Runs the checks. Everything it keeps is used by one listener, which owns it.
 fn conductor(w: &mut WindowSetup, windows: Handles, results: Shared<Results>, failed: Shared<bool>) {
 	let started = Instant::now();
 	let mut frames = 0u64;
 	let mut opened: Option<WindowId> = None;
 
 	let pongs = results.clone(); // two listeners use it: each gets its own handle
-	*w.on.message::<Pong>() += |_, _| pongs.with(|r| r.pongs += 1);
+	*w.on.message::<Pong>() += move |_, _, _| pongs.with(|r| r.pongs += 1);
 
-	w.on.frame += move |ctx| {
+	w.on.frame += move |_, ctx| {
 		frames += 1;
 		ctx.canvas.set_background(Color::BLACK);
 		if frames == 3 {
 			// Open a window from inside a listener.
 			let r = results.clone();
 			let id = ctx.create_window(small("smoke: opened from a listener"), move |w| {
-				w.on.frame += move |ctx| {
+				w.on.frame += move |_, ctx| {
 					r.with(|r| r.opened_frames += 1);
 					ctx.canvas.set_background(Color::BLACK);
 				};

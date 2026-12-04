@@ -3,9 +3,10 @@
 //! needs only this crate.
 //!
 //! - **Windows:** any number of windows, each set up by an initializer that
-//!   adds event listeners and owns its data. See [`Purple`], [`AppContext`] and [`WindowSetup`].
+//!   adds event listeners and returns the window's state, which every
+//!   listener gets. See [`Purple`], [`AppContext`] and [`WindowSetup`].
 //! - **Macros** (the `macros` feature, on by default): [`macro@application`],
-//!   [`macro@main`], [`macro@window`] and [`derive@ShaderParams`].
+//!   [`macro@main`] and [`derive@ShaderParams`].
 //!
 //! Windows draw [scenes](scene): each has one (`w.scene`, `ctx.scene`) that
 //! is rendered whenever it changes. All sizes and coordinates are physical
@@ -20,20 +21,28 @@
 //!     WindowConfig::new().with_title("Hello purple").with_size(800, 600)
 //! }
 //!
-//! // The whole app: one window whose listeners share plain `let mut` locals.
+//! /// What the window's listeners share.
+//! struct Hello {
+//!     clicks: u32,
+//!     label: NodeId<Text>,
+//!     style: TextStyle,
+//! }
+//!
+//! // The whole app: one window.
 //! #[purple_app::application(window_conf)]
-//! fn hello(w: &mut WindowSetup) {
-//!     let mut clicks = 0;
+//! fn hello(w: &mut WindowSetup<Hello>) -> Hello {
 //!     let style = TextStyle::new(32.0, Color::WHITE);
 //!     let label = w.scene.add(
 //!         w.scene.root(),
 //!         Text::new(w.gpu().fonts(), "0 clicks", &style).with_transform(Affine::IDENTITY.translate(24, 24)),
 //!     );
 //!     w.canvas.set_background(Color::rgb(24, 16, 36));
-//!     w.on.mouse_down += |ctx, _button| {
-//!         clicks += 1;
-//!         ctx.scene[label].layout = TextLayout::new(ctx.gpu().fonts(), &format!("{clicks} clicks"), &style);
+//!     w.on.mouse_down += |s, ctx, _button| {
+//!         s.clicks += 1;
+//!         let text = format!("{} clicks", s.clicks);
+//!         ctx.scene[s.label].layout = TextLayout::new(ctx.gpu().fonts(), &text, &s.style);
 //!     };
+//!     Hello { clicks: 0, label, style }
 //! }
 //! ```
 
@@ -54,7 +63,7 @@ pub mod input;
 mod pacing;
 mod runner;
 pub mod shared;
-pub mod vars;
+mod state;
 pub mod window;
 
 pub use app::{AppContext, MaybeSend, Purple};
@@ -62,35 +71,28 @@ pub use events::{Event, IntoListen, Listen, MessageEvent, MessageListener, Subsc
 pub use input::{ButtonState, Input, Key, KeyEvent, LogicalKey, Modifiers, MouseButton, NamedKey, ScrollDelta};
 pub use pacing::Redraw;
 pub use shared::Shared;
-pub use vars::{Var, Vars};
 pub use window::{WindowConfig, WindowContext, WindowId, WindowRef, WindowSetup};
 
 #[cfg(feature = "macros")]
 #[doc(hidden)]
-#[path = "macro_support.rs"]
 pub mod __private;
 
 /// Procedural macros (the `macros` feature, on by default).
 ///
-/// - `#[purple_app::window]` lets a window initializer's listeners share plain
-///   `let mut` locals.
 /// - `#[purple_app::main]` turns a function taking `&AppContext` into the app's
 ///   entry point, on native and the web.
 /// - `#[purple_app::application(config_fn)]` makes a window initializer the
 ///   whole app: one window, opened directly.
 /// - `#[derive(ShaderParams)]` lays a struct out by WGSL's uniform rules,
 ///   for effect parameters (see [`shader::ShaderParams`]).
-///
-/// (The `window` attribute and the `window` module share a name; Rust keeps
-/// macros and modules apart.)
 #[cfg(feature = "macros")]
-pub use purple_macros::{ShaderParams, application, main, window};
+pub use purple_macros::{ShaderParams, application, main};
 
 pub mod prelude {
 	pub use crate::{
 		AppContext, ButtonState, Event, Input, IntoListen, Key, KeyEvent, Listen, LogicalKey, MaybeSend, MessageEvent,
-		MessageListener, Modifiers, MouseButton, NamedKey, Purple, Redraw, ScrollDelta, Shared, Subscription, Var,
-		Vars, WindowConfig, WindowContext, WindowEvents, WindowId, WindowRef, WindowSetup,
+		MessageListener, Modifiers, MouseButton, NamedKey, Purple, Redraw, ScrollDelta, Shared, Subscription,
+		WindowConfig, WindowContext, WindowEvents, WindowId, WindowRef, WindowSetup,
 	};
 	pub use purple_gfx::prelude::*;
 }

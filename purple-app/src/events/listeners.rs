@@ -5,7 +5,7 @@
 //! dropped, and a listener can remove itself by returning [`Listen::Stop`].
 //!
 //! Each signature gets its `+=` and `add` from `listener_signature!`, so
-//! closure parameter types are inferred: `on.key_down += |ctx, key| …`.
+//! closure parameter types are inferred: `on.key_down += |s, ctx, key| …`.
 
 use std::fmt;
 use std::sync::Arc;
@@ -148,6 +148,11 @@ impl<F: ?Sized> Event<F> {
 		}
 	}
 
+	/// Add `other`'s listeners after these.
+	pub(crate) fn append(&mut self, mut other: Event<F>) {
+		self.listeners.append(&mut other.listeners);
+	}
+
 	/// Put fired listeners back, before any added while firing.
 	pub(crate) fn restore(&mut self, firing: Firing<F>) {
 		let added = std::mem::replace(&mut self.listeners, firing.listeners);
@@ -178,18 +183,19 @@ impl<F: ?Sized> Firing<F> {
 	}
 }
 
-/// Define a listener signature: a `dyn FnMut` type alias, plus `+=` and
-/// `add` for `Event`s of it, wrapping closures that return `()` or `Listen`.
+/// Define a listener signature, generic over one type (the window's
+/// state): a `dyn FnMut` type alias, plus `+=` and `add` for `Event`s of
+/// it, wrapping closures that return `()` or `Listen`.
 ///
 /// ```ignore
-/// listener_signature!(pub type KeyFn = fn(ctx: &mut WindowContext<'_>, key: &KeyEvent));
+/// listener_signature!(pub type KeyFn<S> = fn(state: &mut S, ctx: &mut WindowContext<'_, S>, key: &KeyEvent));
 /// ```
 macro_rules! listener_signature {
-	($(#[$meta:meta])* $vis:vis type $alias:ident = fn($($arg:ident: $ty:ty),* $(,)?);) => {
+	($(#[$meta:meta])* $vis:vis type $alias:ident<$g:ident> = fn($($arg:ident: $ty:ty),* $(,)?);) => {
 		$(#[$meta])*
-		$vis type $alias = dyn FnMut($($ty),*) -> $crate::Listen;
+		$vis type $alias<$g> = dyn FnMut($($ty),*) -> $crate::Listen;
 
-		impl<G, R> ::std::ops::AddAssign<G> for $crate::Event<$alias>
+		impl<$g, G, R> ::std::ops::AddAssign<G> for $crate::Event<$alias<$g>>
 		where
 			G: FnMut($($ty),*) -> R + 'static,
 			R: $crate::IntoListen,
@@ -200,7 +206,7 @@ macro_rules! listener_signature {
 			}
 		}
 
-		impl $crate::Event<$alias> {
+		impl<$g> $crate::Event<$alias<$g>> {
 			/// Add a listener that stays registered while the returned
 			/// [`Subscription`]($crate::Subscription) is kept.
 			pub fn add<G, R>(&mut self, mut listener: G) -> $crate::Subscription
@@ -227,26 +233,28 @@ mod tests {
 	/// listeners can add listeners while it fires.
 	struct Ctx<'a> {
 		log: &'a mut Vec<String>,
-		event: &'a mut Event<TestFn>,
+		event: &'a mut Event<TestFn<u32>>,
 	}
 
+	// The number first: a context first would overlap the window's own
+	// `ContextListener<S>` signature.
 	listener_signature!(
-		type TestFn = fn(ctx: &mut Ctx<'_>, n: u32);
+		type TestFn<N> = fn(n: N, ctx: &mut Ctx<'_>);
 	);
 
 	/// Fire the way the window does: take the listeners out, call them
 	/// with a context that can reach the event, put them back.
-	fn fire(event: &mut Event<TestFn>, log: &mut Vec<String>, n: u32) {
+	fn fire(event: &mut Event<TestFn<u32>>, log: &mut Vec<String>, n: u32) {
 		let mut firing = event.take();
-		firing.fire(|listener| listener(&mut Ctx { log, event }, n));
+		firing.fire(|listener| listener(n, &mut Ctx { log, event }));
 		event.restore(firing);
 	}
 
 	#[test]
 	fn listeners_run_in_order_with_inferred_arguments() {
-		let mut event = Event::<TestFn>::default();
-		event += |ctx, n| ctx.log.push(format!("a{n}"));
-		event += |ctx, n| ctx.log.push(format!("b{n}"));
+		let mut event = Event::<TestFn<u32>>::default();
+		event += |n, ctx| ctx.log.push(format!("a{n}"));
+		event += |n, ctx| ctx.log.push(format!("b{n}"));
 		let mut log = Vec::new();
 		fire(&mut event, &mut log, 1);
 		fire(&mut event, &mut log, 2);
@@ -255,12 +263,12 @@ mod tests {
 
 	#[test]
 	fn stop_removes_the_listener_after_its_call() {
-		let mut event = Event::<TestFn>::default();
-		event += |ctx, _| {
+		let mut event = Event::<TestFn<u32>>::default();
+		event += |_, ctx| {
 			ctx.log.push("once".into());
 			Listen::Stop
 		};
-		event += |ctx, _| ctx.log.push("always".into());
+		event += |_, ctx| ctx.log.push("always".into());
 		let mut log = Vec::new();
 		fire(&mut event, &mut log, 0);
 		fire(&mut event, &mut log, 0);
@@ -270,10 +278,10 @@ mod tests {
 
 	#[test]
 	fn subscriptions_remove_on_drop_or_cancel() {
-		let mut event = Event::<TestFn>::default();
-		let kept = event.add(|ctx, _| ctx.log.push("kept".into()));
-		let dropped = event.add(|ctx, _| ctx.log.push("dropped".into()));
-		let cancelled = event.add(|ctx, _| ctx.log.push("cancelled".into()));
+		let mut event = Event::<TestFn<u32>>::default();
+		let kept = event.add(|_, ctx| ctx.log.push("kept".into()));
+		let dropped = event.add(|_, ctx| ctx.log.push("dropped".into()));
+		let cancelled = event.add(|_, ctx| ctx.log.push("cancelled".into()));
 		drop(dropped);
 		cancelled.cancel();
 		let mut log = Vec::new();
@@ -285,7 +293,7 @@ mod tests {
 
 	#[test]
 	fn a_subscription_reports_when_its_listener_stopped_itself() {
-		let mut event = Event::<TestFn>::default();
+		let mut event = Event::<TestFn<u32>>::default();
 		let sub = event.add(|_, _| Listen::Stop);
 		fire(&mut event, &mut Vec::new(), 0);
 		assert!(!sub.is_active());
@@ -294,11 +302,11 @@ mod tests {
 
 	#[test]
 	fn listeners_added_while_firing_run_from_the_next_time() {
-		let mut event = Event::<TestFn>::default();
-		event += |ctx, n| {
+		let mut event = Event::<TestFn<u32>>::default();
+		event += |n, ctx| {
 			ctx.log.push(format!("outer{n}"));
 			if n == 1 {
-				*ctx.event += |ctx, n| ctx.log.push(format!("inner{n}"));
+				*ctx.event += |n, ctx| ctx.log.push(format!("inner{n}"));
 			}
 		};
 		let mut log = Vec::new();
@@ -309,14 +317,14 @@ mod tests {
 
 	#[test]
 	fn a_listener_cancelled_by_an_earlier_one_is_skipped() {
-		let mut event = Event::<TestFn>::default();
+		let mut event = Event::<TestFn<u32>>::default();
 		let later: Rc<RefCell<Option<Subscription>>> = Rc::default();
 		let handle = later.clone();
-		event += move |ctx, _| {
+		event += move |_, ctx| {
 			ctx.log.push("first".into());
 			handle.borrow_mut().take(); // drops the second listener's Subscription
 		};
-		*later.borrow_mut() = Some(event.add(|ctx, _| ctx.log.push("second".into())));
+		*later.borrow_mut() = Some(event.add(|_, ctx| ctx.log.push("second".into())));
 		let mut log = Vec::new();
 		fire(&mut event, &mut log, 0);
 		assert_eq!(log, ["first"]);
@@ -325,7 +333,7 @@ mod tests {
 
 	#[test]
 	fn clear_removes_everything_and_deactivates_subscriptions() {
-		let mut event = Event::<TestFn>::default();
+		let mut event = Event::<TestFn<u32>>::default();
 		event += |_, _| {};
 		let sub = event.add(|_, _| {});
 		event.clear();

@@ -40,17 +40,22 @@ fn main(app: &AppContext) -> purple_app::Result<()> {
 	Ok(())
 }
 
+/// A shapes window's state.
+struct Shapes {
+	pos: Point,
+	vel: Vec2,
+	frames: u64,
+}
+
+const RADIUS: f64 = 30.0;
+
 /// A window initializer can be a plain function, so N can open more of them.
-fn shapes(w: &mut WindowSetup, links: Links) {
-	let radius = 30.0;
-	let pos = w.var(Point::new(200, 150));
-	let vel = w.var(Vec2::new(240, 180));
-	let frames = w.var(0u64);
+fn shapes(w: &mut WindowSetup<Shapes>, links: Links) -> Shapes {
 	// Shaped once here; only the frame listener uses it, so it just moves in.
 	let title = TextLayout::new(w.gpu().fonts(), "purple", &TextStyle::new(30.0, Color::WHITE).bold());
 
 	let for_keys = links.clone();
-	w.on.key_down += move |ctx, key| match key.key {
+	w.on.key_down += move |_, ctx, key| match key.key {
 		Key::Escape => ctx.close(),
 		Key::Space if !key.repeat => {
 			ctx.app().window(for_keys.pixels).send(Pulse);
@@ -69,15 +74,16 @@ fn shapes(w: &mut WindowSetup, links: Links) {
 
 	let layer = w.scene.immediate(w.scene.root());
 	w.canvas.set_background(Color::rgb(24, 16, 36));
-	w.on.frame += move |ctx| {
-		exit_after_frames(ctx, frames);
+	w.on.frame += move |s, ctx| {
+		exit_after_frames(ctx, &mut s.frames);
 		let size = ctx.size().to_f64();
 		let dt = ctx.delta().min(0.1);
+		let radius = RADIUS;
 		// Polling works alongside events: drag the ball while the button is held.
 		match (ctx.input.mouse_button(MouseButton::Left).down, ctx.input.mouse()) {
-			(true, Some(mouse)) => ctx[pos] = mouse,
+			(true, Some(mouse)) => s.pos = mouse,
 			_ => {
-				let (p, v) = ctx.vars.get2_mut(pos, vel);
+				let (p, v) = (&mut s.pos, &mut s.vel);
 				*p += *v * dt;
 				let mut bounced = false;
 				if p.x < radius || p.x > size.width - radius {
@@ -97,8 +103,8 @@ fn shapes(w: &mut WindowSetup, links: Links) {
 		}
 
 		let fps = format!("{:.0} fps · {}x{}", ctx.fps(), ctx.size().width, ctx.size().height);
-		let spin = ctx[frames] as f64 * 0.03;
-		let ball = ctx[pos];
+		let spin = s.frames as f64 * 0.03;
+		let ball = s.pos;
 		let id = Affine::IDENTITY;
 		// An immediate layer: it all moves or follows the size.
 		let mut g = ctx.scene.draw(layer);
@@ -117,16 +123,29 @@ fn shapes(w: &mut WindowSetup, links: Links) {
 			&circle_segment(size.width - 90.0, 80.0, 50.0, 25.0, spin, std::f64::consts::PI * 1.5),
 			Color::rgb(255, 170, 60),
 		);
-		g.fill(&circle(ball.x, ball.y, radius), Color::rgb(255, 80, 140));
+		g.fill(&circle(ball.x, ball.y, RADIUS), Color::rgb(255, 80, 140));
 		g.draw_text(&title, id.translate(36, 30));
 		// Changes every frame; text the layer drew last build is reused.
 		g.text(&fps, &TextStyle::new(14.0, Color::rgb(220, 205, 245)), id.translate(36, 76));
 	};
+	Shapes {
+		pos: Point::new(200, 150),
+		vel: Vec2::new(240, 180),
+		frames: 0,
+	}
+}
+
+/// The pixels window's state.
+#[derive(Default)]
+struct Pixels {
+	time: f64,
+	frames: u64,
+	flash: f64,
 }
 
 /// A 128x128 PixelBuffer redrawn on the CPU each frame, uploaded, and scaled
 /// up with nearest-neighbour sampling.
-fn pixels(w: &mut WindowSetup, bounces: Shared<u32>) {
+fn pixels(w: &mut WindowSetup<Pixels>, bounces: Shared<u32>) -> Pixels {
 	let mut buffer = PixelBuffer::new(128, 128);
 	let texture = w.gpu().create_texture(128, 128).unwrap();
 	let image = w
@@ -137,27 +156,24 @@ fn pixels(w: &mut WindowSetup, bounces: Shared<u32>) {
 		w.scene.root(),
 		Text::new(w.gpu().fonts(), "", &label_style).with_transform(Affine::IDENTITY.translate(16, 12)),
 	);
-	let time = w.var(0.0f64);
-	let frames = w.var(0u64);
-	let flash = w.var(0.0f64);
 
 	// A pulse from a shapes window: flash for half a second.
-	*w.on.message::<Pulse>() += move |ctx, _pulse| ctx[flash] = 0.5;
+	*w.on.message::<Pulse>() += |s, _ctx, _pulse| s.flash = 0.5;
 
-	w.on.key_down += |ctx, key| {
+	w.on.key_down += |_, ctx, key| {
 		if key.key == Key::Escape {
 			ctx.close();
 		}
 	};
 
 	// `buffer` and `texture` are only used here, so the closure owns them.
-	w.on.frame += move |ctx| {
-		exit_after_frames(ctx, frames);
-		ctx[time] += ctx.delta();
-		ctx[flash] = (ctx[flash] - ctx.delta()).max(0.0);
+	w.on.frame += move |s, ctx| {
+		exit_after_frames(ctx, &mut s.frames);
+		s.time += ctx.delta();
+		s.flash = (s.flash - ctx.delta()).max(0.0);
 
 		// "CPU rendering": write pixels straight into the buffer.
-		let t = ctx[time];
+		let t = s.time;
 		for y in 0..buffer.height() {
 			for x in 0..buffer.width() {
 				let (fx, fy) = (x as f64 / 16.0, y as f64 / 16.0);
@@ -177,26 +193,27 @@ fn pixels(w: &mut WindowSetup, bounces: Shared<u32>) {
 		let scale = (size.width / 128.0).min(size.height / 128.0);
 		let offset_x = (size.width - 128.0 * scale) / 2.0;
 		let offset_y = (size.height - 128.0 * scale) / 2.0;
-		let flash = (ctx[flash] * 2.0 * 255.0) as u8;
+		let flash = (s.flash * 2.0 * 255.0) as u8;
 		ctx.canvas.set_background(Color::rgb(flash, flash, flash));
 		ctx.scene[image].transform = Affine::IDENTITY.translate(offset_x, offset_y).scale(scale);
 		// The texture's pixels changed, which the scene can't see: mark the
 		// image changed so the window renders again.
-		let _ = &mut ctx.scene[image];
+		ctx.scene.touch(image);
 		let text = format!("{} bounces", bounces.get());
 		ctx.scene[label].layout = TextLayout::new(ctx.gpu().fonts(), &text, &label_style);
 	};
+	Pixels::default()
 }
 
 /// With `PURPLE_EXIT_AFTER_FRAMES=n`, quit after n frames (for testing).
-fn exit_after_frames(ctx: &mut WindowContext, frames: Var<u64>) {
-	ctx[frames] += 1;
+fn exit_after_frames<S>(ctx: &mut WindowContext<S>, frames: &mut u64) {
+	*frames += 1;
 	if let Some(limit) = std::env::var("PURPLE_EXIT_AFTER_FRAMES")
 		.ok()
 		.and_then(|v| v.parse::<u64>().ok())
-		&& ctx[frames] >= limit
+		&& *frames >= limit
 	{
-		println!("{} frames, last frame {:.1} fps", ctx[frames], ctx.fps());
+		println!("{frames} frames, last frame {:.1} fps", ctx.fps());
 		ctx.app().exit();
 	}
 }

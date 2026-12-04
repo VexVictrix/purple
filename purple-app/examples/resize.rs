@@ -56,48 +56,49 @@ fn main() {
 	.unwrap();
 }
 
-/// Every `let mut` the listeners use becomes window state, thanks to
-/// `#[purple_app::window]`: no `w.var`, no `ctx[…]`.
-#[purple_app::window]
-fn resize_test(w: &mut WindowSetup, auto_at_start: bool) {
-	let mut frames = 0u64;
-	let mut resizes = 0u64;
-	let mut mismatched_frames = 0u64;
-	let mut time = 0.0f64;
-	let mut auto = auto_at_start;
-	let mut auto_time = 0.0f64;
+/// What the listeners share.
+#[derive(Default)]
+struct ResizeTest {
+	frames: u64,
+	resizes: u64,
+	mismatched_frames: u64,
+	time: f64,
+	auto: bool,
+	auto_time: f64,
+}
 
-	w.on.resized += |ctx| {
-		resizes += 1;
+fn resize_test(w: &mut WindowSetup<ResizeTest>, auto_at_start: bool) -> ResizeTest {
+	w.on.resized += |s, ctx| {
+		s.resizes += 1;
 		let size = ctx.size();
 		println!(
 			"resize #{:<5} frame {:<6} -> {}x{}",
-			resizes, frames, size.width, size.height
+			s.resizes, s.frames, size.width, size.height
 		);
 	};
 
-	w.on.key_down += |ctx, key| match key.key {
+	w.on.key_down += |s, ctx, key| match key.key {
 		Key::Escape => ctx.app().exit(),
-		Key::Space if !key.repeat => auto = !auto,
+		Key::Space if !key.repeat => s.auto = !s.auto,
 		_ => {}
 	};
 
 	let layer = w.scene.immediate(w.scene.root());
-	w.on.frame += |ctx| {
-		frames += 1;
+	w.on.frame += move |s, ctx| {
+		s.frames += 1;
 		let dt = ctx.delta().min(0.1);
-		time += dt;
+		s.time += dt;
 
 		if let Some(limit) = std::env::var("PURPLE_EXIT_AFTER_FRAMES")
 			.ok()
 			.and_then(|v| v.parse::<u64>().ok())
-			&& frames >= limit
+			&& s.frames >= limit
 		{
 			println!(
 				"{} frames, {} resizes, {} mismatched frames",
-				frames, resizes, mismatched_frames
+				s.frames, s.resizes, s.mismatched_frames
 			);
-			if mismatched_frames > 0 {
+			if s.mismatched_frames > 0 {
 				// A failed check, for scripts and CI.
 				std::process::exit(1);
 			}
@@ -108,18 +109,18 @@ fn resize_test(w: &mut WindowSetup, auto_at_start: bool) {
 		let window_size = ctx.window_size();
 		let mismatch = (canvas_size.width, canvas_size.height) != (window_size.width, window_size.height);
 		if mismatch {
-			mismatched_frames += 1;
+			s.mismatched_frames += 1;
 			eprintln!(
 				"frame {}: canvas {}x{} but window {}x{}",
-				frames, canvas_size.width, canvas_size.height, window_size.width, window_size.height
+				s.frames, canvas_size.width, canvas_size.height, window_size.width, window_size.height
 			);
 		}
 
 		// Automatic resizing: sweep the size along a Lissajous curve. Requested
 		// after the check above, since it applies from the next frame on.
-		if auto {
-			auto_time += dt;
-			let t = auto_time;
+		if s.auto {
+			s.auto_time += dt;
+			let t = s.auto_time;
 			let w = 500.0 + 300.0 * (t * 1.3).sin();
 			let h = 400.0 + 200.0 * (t * 1.9).cos();
 			ctx.window().set_size(w as u32, h as u32);
@@ -131,13 +132,13 @@ fn resize_test(w: &mut WindowSetup, auto_at_start: bool) {
 			canvas_size.height,
 			window_size.width,
 			window_size.height,
-			frames,
-			resizes,
-			mismatched_frames,
+			s.frames,
+			s.resizes,
+			s.mismatched_frames,
 			ctx.fps(),
-			if auto { "on" } else { "off" },
+			if s.auto { "on" } else { "off" },
 		);
-		let bar_time = time;
+		let bar_time = s.time;
 
 		let (w, h) = (canvas_size.width as f64, canvas_size.height as f64);
 		let id = Affine::IDENTITY;
@@ -176,15 +177,19 @@ fn resize_test(w: &mut WindowSetup, auto_at_start: bool) {
 		g.stroke(&circle(w / 2.0, h / 2.0, 40.0), Color::WHITE, &Stroke::new(2.0));
 
 		// Corner squares.
-		let s = 16.0;
-		g.fill(&rect(0.0, 0.0, s, s), Color::RED);
-		g.fill(&rect(w - s, 0.0, s, s), Color::GREEN);
-		g.fill(&rect(0.0, h - s, s, s), Color::BLUE);
-		g.fill(&rect(w - s, h - s, s, s), Color::rgb(255, 255, 0));
+		let c = 16.0;
+		g.fill(&rect(0.0, 0.0, c, c), Color::RED);
+		g.fill(&rect(w - c, 0.0, c, c), Color::GREEN);
+		g.fill(&rect(0.0, h - c, c, c), Color::BLUE);
+		g.fill(&rect(w - c, h - c, c, c), Color::rgb(255, 255, 0));
 
 		// 1-pixel border on the outermost pixels.
 		g.stroke(&rect(0.5, 0.5, w - 1.0, h - 1.0), Color::WHITE, &thin);
 
 		g.text(&info, &TextStyle::new(16.0, Color::WHITE), id.translate(28, 28));
 	};
+	ResizeTest {
+		auto: auto_at_start,
+		..Default::default()
+	}
 }
