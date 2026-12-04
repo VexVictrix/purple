@@ -34,6 +34,10 @@ browser.
 - **Windows.** Any number of windows with no "main" one, each on its own thread
   (natively). Every window has its own state, and the app can own a value
   shared by all windows.
+- **Layer surfaces.** On Wayland a window can be a panel, dock, wallpaper,
+  launcher or overlay instead (`WindowConfig::with_layer_shell`), anchored to
+  monitor edges and reserving screen space. Needs a compositor with the layer
+  shell (not GNOME).
 - **Web.** Uses WebGPU when available and falls back to WebGL2.
 - **Headless.** `purple-gfx` is everything but windows, without winit:
   render to a texture or an image, of any size (`Canvas::export` renders in tiles).

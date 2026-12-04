@@ -10,6 +10,36 @@
  
  /// Re-exports of some crates, for convenience.
  pub mod reexports {
+--- a/src/shell/wlr_layer/dispatch.rs
++++ b/src/shell/wlr_layer/dispatch.rs
+@@ -67,7 +67,9 @@
+         if let Some(layer_surface) = LayerSurface::from_wlr_surface(surface) {
+             match event {
+                 zwlr_layer_surface_v1::Event::Configure { serial, width, height } => {
+-                    surface.ack_configure(serial);
++                    // purple-winit: not acknowledged here. The serial is passed to
++                    // `LayerShellHandler::configure`, and the handler (winit) acks it,
++                    // together with the first buffer of the new size.
+ 
+                     let configure = LayerSurfaceConfigure { new_size: (width, height) };
+                     data.configure(conn, qh, &layer_surface, configure, serial);
+--- a/src/shell/wlr_layer/mod.rs
++++ b/src/shell/wlr_layer/mod.rs
+@@ -161,6 +161,14 @@
+         }
+     }
+ 
++    /// purple-winit: acknowledge a configure (`LayerShellHandler::configure` no
++    /// longer does it for you).
++    pub fn ack_configure(&self, serial: u32) {
++        match self.0.kind {
++            SurfaceKind::Wlr(ref wlr) => wlr.ack_configure(serial),
++        }
++    }
++
+     pub fn kind(&self) -> &SurfaceKind {
+         &self.0.kind
+     }
 --- a/src/shell/xdg/window/inner.rs
 +++ b/src/shell/xdg/window/inner.rs
 @@ -72,8 +72,9 @@
@@ -24,3 +54,24 @@
  
                      let configure = { window.0.pending_configure.lock().unwrap().clone() };
                      WindowHandler::configure(data, conn, qh, &window, configure, serial);
+--- a/src/shell/xdg/window/mod.rs
++++ b/src/shell/xdg/window/mod.rs
+@@ -99,6 +99,18 @@
+ }
+ 
+ impl WindowConfigure {
++    /// purple-winit: a configure with only a size (no states, no capabilities,
++    /// server-side decorations), for a layer surface handled like a window.
++    pub fn from_size(new_size: (Option<NonZeroU32>, Option<NonZeroU32>)) -> Self {
++        Self {
++            new_size,
++            suggested_bounds: None,
++            decoration_mode: DecorationMode::Server,
++            state: WindowState::empty(),
++            capabilities: WindowManagerCapabilities::empty(),
++        }
++    }
++
+     /// Is [`WindowState::MAXIMIZED`] state is set.
+     #[inline]
+     pub fn is_maximized(&self) -> bool {

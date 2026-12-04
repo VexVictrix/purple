@@ -1,4 +1,5 @@
 use super::Redraw;
+use super::layer::LayerShell;
 use crate::math::Dimensions;
 
 /// How a window is created. Sizes are physical pixels.
@@ -16,6 +17,9 @@ pub struct WindowConfig {
 	pub redraw: Redraw,
 	/// Web only: id of an existing `<canvas>` to use instead of appending a new one.
 	pub canvas_id: Option<String>,
+	/// Open as a layer surface (a panel, wallpaper, overlay, ...) instead of
+	/// a normal window. Wayland only; see [`layer`](super::layer).
+	pub layer_shell: Option<LayerShell>,
 }
 
 impl WindowConfig {
@@ -72,6 +76,16 @@ impl WindowConfig {
 		})
 	}
 
+	/// Open as a layer surface: a panel, dock, wallpaper, launcher or
+	/// overlay that belongs to the desktop (see [`layer`](super::layer)). The
+	/// size is the size asked for; 0 on an axis stretches the surface between
+	/// its two anchors on that axis. Title, decorations, min size, resizable
+	/// and fullscreen don't apply. Wayland only: opening fails elsewhere.
+	pub fn with_layer_shell(mut self, layer_shell: LayerShell) -> Self {
+		self.layer_shell = Some(layer_shell);
+		self
+	}
+
 	pub fn with_canvas_id(mut self, canvas_id: impl Into<String>) -> Self {
 		self.canvas_id = Some(canvas_id.into());
 		self
@@ -90,6 +104,7 @@ impl Default for WindowConfig {
 			vsync: true,
 			redraw: Redraw::Continuous,
 			canvas_id: None,
+			layer_shell: None,
 		}
 	}
 }

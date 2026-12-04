@@ -8,7 +8,7 @@
  use crate::event_loop::{ActiveEventLoop, EventLoop, EventLoopBuilder};
  use crate::monitor::MonitorHandle;
  use crate::window::{Window, WindowAttributes};
-@@ -81,6 +82,23 @@
+@@ -81,6 +82,28 @@
  pub trait WindowExtWayland {
      /// Returns `xdg_toplevel` of the window or [`None`] if the window is X11 window.
      fn xdg_toplevel(&self) -> Option<NonNull<c_void>>;
@@ -29,10 +29,15 @@
 +    /// acknowledged with it (see [`set_synchronized_resize`](Self::set_synchronized_resize)).
 +    /// Call it right before presenting. On X11 it is `pre_present_notify`.
 +    fn pre_present_notify_for_size(&self, size: PhysicalSize<u32>);
++
++    /// purple-winit: change a layer surface's settings (see
++    /// [`WindowAttributesExtWayland::with_layer_shell`]). They apply with the next
++    /// frame. Does nothing on a normal window or on X11.
++    fn set_layer_shell(&self, attributes: LayerShellAttributes);
  }
  
  impl WindowExtWayland for Window {
-@@ -94,6 +112,30 @@
+@@ -94,6 +117,40 @@
              crate::platform_impl::Window::Wayland(window) => window.xdg_toplevel(),
          }
      }
@@ -60,21 +65,236 @@
 +            },
 +        }
 +    }
++
++    #[inline]
++    fn set_layer_shell(&self, attributes: LayerShellAttributes) {
++        match &self.window {
++            #[cfg(x11_platform)]
++            crate::platform_impl::Window::X(_) => {},
++            #[cfg(wayland_platform)]
++            crate::platform_impl::Window::Wayland(window) => window.set_layer_shell(attributes),
++        }
++    }
  }
  
  /// Additional methods on [`WindowAttributes`] that are specific to Wayland.
+@@ -106,6 +163,20 @@
+     /// For details about application ID conventions, see the
+     /// [Desktop Entry Spec](https://specifications.freedesktop.org/desktop-entry-spec/desktop-entry-spec-latest.html#desktop-file-id)
+     fn with_name(self, general: impl Into<String>, instance: impl Into<String>) -> Self;
++
++    /// purple-winit: make the window a *layer surface* (protocol
++    /// `zwlr_layer_shell_v1`) instead of a normal window: a panel, wallpaper,
++    /// launcher or overlay that belongs to a monitor, anchored to its edges.
++    ///
++    /// The inner size is the size asked for; 0 on an axis stretches the surface
++    /// between the two anchors on that axis (a bar anchored left and right with
++    /// width 0 spans the screen). The compositor sends the actual size as a
++    /// normal resize. Title, decorations, min/max size, maximize and fullscreen
++    /// don't apply to a layer surface and are ignored.
++    ///
++    /// Creating the window fails if the compositor has no layer shell (GNOME,
++    /// for one). Ignored on X11.
++    fn with_layer_shell(self, attributes: LayerShellAttributes) -> Self;
+ }
+ 
+ impl WindowAttributesExtWayland for WindowAttributes {
+@@ -115,6 +186,101 @@
+             Some(crate::platform_impl::ApplicationName::new(general.into(), instance.into()));
+         self
+     }
++
++    #[inline]
++    fn with_layer_shell(mut self, attributes: LayerShellAttributes) -> Self {
++        self.platform_specific.layer_shell = Some(attributes);
++        self
++    }
++}
++
++/// purple-winit: how a layer surface is placed (see
++/// [`WindowAttributesExtWayland::with_layer_shell`]). Sizes are physical pixels;
++/// winit converts them with the window's scale factor.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub struct LayerShellAttributes {
++    /// Which layer it lives on.
++    pub layer: Layer,
++    /// The monitor edges it is attached to. None: centred.
++    pub anchor: Anchor,
++    /// How much of the screen it keeps windows out of.
++    pub exclusive_zone: ExclusiveZone,
++    /// Distance from the anchored edges: top, right, bottom, left.
++    pub margin: [i32; 4],
++    /// Whether and how it gets keyboard input.
++    pub keyboard_interactivity: KeyboardInteractivity,
++    /// What kind of surface it is ("panel", "wallpaper", ...), for the
++    /// compositor's rules. Can't be changed after creation.
++    pub namespace: String,
++}
++
++impl Default for LayerShellAttributes {
++    fn default() -> Self {
++        Self {
++            layer: Layer::Top,
++            anchor: Anchor::empty(),
++            exclusive_zone: ExclusiveZone::None,
++            margin: [0; 4],
++            keyboard_interactivity: KeyboardInteractivity::None,
++            namespace: String::new(),
++        }
++    }
++}
++
++/// purple-winit: the layers, back to front. Normal windows go between
++/// `Bottom` and `Top`.
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
++pub enum Layer {
++    /// Wallpapers.
++    Background,
++    /// Below windows: desktop widgets.
++    Bottom,
++    /// Above windows: panels, docks, launchers.
++    #[default]
++    Top,
++    /// Above everything, fullscreen windows too: notifications, overlays,
++    /// lock screens.
++    Overlay,
++}
++
++bitflags::bitflags! {
++    /// purple-winit: monitor edges a layer surface is attached to.
++    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
++    pub struct Anchor: u32 {
++        const TOP = 1;
++        const BOTTOM = 2;
++        const LEFT = 4;
++        const RIGHT = 8;
++    }
++}
++
++/// purple-winit: how much of the monitor a layer surface reserves.
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
++pub enum ExclusiveZone {
++    /// Its own thickness, when it is anchored along one edge (a bar);
++    /// otherwise nothing. Follows the surface's size.
++    Auto,
++    /// This many physical pixels from the anchored edge.
++    Exact(u32),
++    /// Nothing reserved, but moved out of other surfaces' zones.
++    #[default]
++    None,
++    /// Nothing reserved, and placed over other surfaces' zones too (a
++    /// wallpaper covering the whole monitor).
++    Ignore,
++}
++
++/// purple-winit: keyboard input for a layer surface.
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
++pub enum KeyboardInteractivity {
++    /// Never gets keys.
++    #[default]
++    None,
++    /// Gets every key while it is shown on the top or overlay layer (a
++    /// launcher, a lock screen).
++    Exclusive,
++    /// Focused when clicked, like a window.
++    OnDemand,
+ }
+ 
+ /// Additional methods on `MonitorHandle` that are specific to Wayland.
+--- a/src/platform_impl/linux/mod.rs
++++ b/src/platform_impl/linux/mod.rs
+@@ -73,6 +73,9 @@
+ pub struct PlatformSpecificWindowAttributes {
+     pub name: Option<ApplicationName>,
+     pub activation_token: Option<ActivationToken>,
++    /// purple-winit: open as a layer surface (Wayland only).
++    #[cfg(wayland_platform)]
++    pub layer_shell: Option<crate::platform::wayland::LayerShellAttributes>,
+     #[cfg(x11_platform)]
+     pub x11: X11WindowAttributes,
+ }
+@@ -96,6 +99,8 @@
+         Self {
+             name: None,
+             activation_token: None,
++            #[cfg(wayland_platform)]
++            layer_shell: None,
+             #[cfg(x11_platform)]
+             x11: X11WindowAttributes {
+                 visual_id: None,
 --- a/src/platform_impl/linux/wayland/state.rs
 +++ b/src/platform_impl/linux/wayland/state.rs
-@@ -269,7 +269,7 @@
+@@ -17,6 +17,9 @@
+ use sctk::seat::pointer::ThemedPointer;
+ use sctk::seat::SeatState;
+ use sctk::shell::xdg::window::{Window, WindowConfigure, WindowHandler};
++use sctk::shell::wlr_layer::{
++    LayerShell, LayerShellHandler, LayerSurface, LayerSurfaceConfigure,
++};
+ use sctk::shell::xdg::XdgShell;
+ use sctk::shell::WaylandSurface;
+ use sctk::shm::slot::SlotPool;
+@@ -63,6 +66,10 @@
+     /// The XDG shell that is used for windows.
+     pub xdg_shell: XdgShell,
+ 
++    /// purple-winit: the layer shell, for windows that are layer surfaces. `None`
++    /// when the compositor has none.
++    pub layer_shell: Option<LayerShell>,
++
+     /// The currently present windows.
+     pub windows: RefCell<AHashMap<WindowId, Arc<Mutex<WindowState>>>>,
+ 
+@@ -168,6 +175,7 @@
+             custom_cursor_pool,
+ 
+             xdg_shell: XdgShell::bind(globals, queue_handle).map_err(WaylandError::Bind)?,
++            layer_shell: LayerShell::bind(globals, queue_handle).ok(),
+             xdg_activation: XdgActivationState::bind(globals, queue_handle).ok(),
+ 
+             windows: Default::default(),
+@@ -269,10 +277,38 @@
          _: &QueueHandle<Self>,
          window: &Window,
          configure: WindowConfigure,
 -        _serial: u32,
 +        serial: u32,
      ) {
-         let window_id = super::make_wid(window.wl_surface());
+-        let window_id = super::make_wid(window.wl_surface());
++        self.configure_window(super::make_wid(window.wl_surface()), configure, serial);
++    }
++}
  
-@@ -290,7 +290,7 @@
++// purple-winit: a layer surface is configured and closed like a window.
++impl LayerShellHandler for WinitState {
++    fn closed(&mut self, _: &Connection, _: &QueueHandle<Self>, layer: &LayerSurface) {
++        let window_id = super::make_wid(layer.wl_surface());
++        Self::queue_close(&mut self.window_compositor_updates, window_id);
++    }
++
++    fn configure(
++        &mut self,
++        _: &Connection,
++        _: &QueueHandle<Self>,
++        layer: &LayerSurface,
++        configure: LayerSurfaceConfigure,
++        serial: u32,
++    ) {
++        let (width, height) = configure.new_size;
++        let configure = WindowConfigure::from_size(super::window::shell::layer_configure_size(
++            width, height,
++        ));
++        self.configure_window(super::make_wid(layer.wl_surface()), configure, serial);
++    }
++}
++
++impl WinitState {
++    /// purple-winit: shared by xdg windows and layer surfaces.
++    fn configure_window(&mut self, window_id: WindowId, configure: WindowConfigure, serial: u32) {
+         let pos = if let Some(pos) =
+             self.window_compositor_updates.iter().position(|update| update.window_id == window_id)
+         {
+@@ -290,7 +326,7 @@
              .expect("got configure for dead window.")
              .lock()
              .unwrap()
@@ -83,12 +303,100 @@
  
          // NOTE: configure demands wl_surface::commit, however winit doesn't commit on behalf of the
          // users, since it can break a lot of things, thus it'll ask users to redraw instead.
+@@ -432,4 +468,5 @@
+ sctk::delegate_registry!(WinitState);
+ sctk::delegate_shm!(WinitState);
+ sctk::delegate_xdg_shell!(WinitState);
++sctk::delegate_layer!(WinitState);
+ sctk::delegate_xdg_window!(WinitState);
 --- a/src/platform_impl/linux/wayland/window/mod.rs
 +++ b/src/platform_impl/linux/wayland/window/mod.rs
-@@ -235,6 +235,16 @@
-     pub(crate) fn xdg_toplevel(&self) -> Option<NonNull<c_void>> {
-         NonNull::new(self.window.xdg_toplevel().id().as_ptr().cast())
+@@ -11,8 +11,7 @@
+ 
+ use sctk::compositor::{CompositorState, Region, SurfaceData};
+ use sctk::reexports::protocols::xdg::activation::v1::client::xdg_activation_v1::XdgActivationV1;
+-use sctk::shell::xdg::window::{Window as SctkWindow, WindowDecorations};
+-use sctk::shell::WaylandSurface;
++use sctk::shell::xdg::window::WindowDecorations;
+ 
+ use tracing::warn;
+ 
+@@ -34,14 +33,18 @@
+ use super::types::xdg_activation::XdgActivationTokenData;
+ use super::{ActiveEventLoop, WaylandError, WindowId};
+ 
++pub(crate) mod shell;
+ pub(crate) mod state;
+ 
++use shell::{LayerState, ShellSurface};
++
+ pub use state::WindowState;
+ 
+ /// The Wayland window.
+ pub struct Window {
+     /// Reference to the underlying SCTK window.
+-    window: SctkWindow,
++    // purple-winit: or layer surface.
++    window: ShellSurface,
+ 
+     /// Window id.
+     window_id: WindowId,
+@@ -104,8 +107,29 @@
+             WindowDecorations::RequestClient
+         };
+ 
+-        let window =
+-            state.xdg_shell.create_window(surface.clone(), default_decorations, &queue_handle);
++        // purple-winit: a layer surface instead of a window, when asked for.
++        let layer_attributes = attributes.platform_specific.layer_shell.clone();
++        let window = match &layer_attributes {
++            Some(layer) => {
++                let Some(layer_shell) = state.layer_shell.as_ref() else {
++                    return Err(os_error!(OsError::Misc(
++                        "the compositor doesn't support layer surfaces (zwlr_layer_shell_v1)"
++                    )));
++                };
++                ShellSurface::Layer(layer_shell.create_layer_surface(
++                    &queue_handle,
++                    surface.clone(),
++                    shell::sctk_layer(layer.layer),
++                    Some(layer.namespace.clone()),
++                    None,
++                ))
++            },
++            None => ShellSurface::Xdg(state.xdg_shell.create_window(
++                surface.clone(),
++                default_decorations,
++                &queue_handle,
++            )),
++        };
+ 
+         let mut window_state = WindowState::new(
+             event_loop_window_target.connection.clone(),
+@@ -116,6 +140,15 @@
+             attributes.preferred_theme,
+         );
+ 
++        // purple-winit: the layer surface's anchors, size and so on, before the
++        // initial commit. The scale isn't known yet (1); they are sent again when
++        // it is.
++        if let Some(attributes) = layer_attributes {
++            window_state.layer =
++                Some(LayerState { attributes, requested_size: size.to_physical(1.) });
++            window_state.apply_layer_state();
++        }
++
+         // Set transparency hint.
+         window_state.set_transparent(attributes.transparent);
+ 
+@@ -233,7 +266,25 @@
      }
+ 
+     pub(crate) fn xdg_toplevel(&self) -> Option<NonNull<c_void>> {
+-        NonNull::new(self.window.xdg_toplevel().id().as_ptr().cast())
++        // purple-winit: `None` for a layer surface.
++        NonNull::new(self.window.xdg_toplevel()?.id().as_ptr().cast())
++    }
 +
 +    /// purple-winit: see `WindowExtWayland::set_synchronized_resize`.
 +    pub(crate) fn set_synchronized_resize(&self, synchronized: bool) {
@@ -96,14 +404,280 @@
 +    }
 +
 +    /// purple-winit: see `WindowExtWayland::pre_present_notify_for_size`.
++    /// purple-winit: see `WindowExtWayland::set_layer_shell`.
++    pub(crate) fn set_layer_shell(&self, attributes: crate::platform::wayland::LayerShellAttributes) {
++        self.window_state.lock().unwrap().set_layer_shell(attributes);
++        // Applies with the next commit.
++        self.request_redraw();
++    }
++
 +    pub(crate) fn pre_present_notify_for_size(&self, size: PhysicalSize<u32>) {
 +        self.window_state.lock().unwrap().pre_present_notify_for_size(size);
-+    }
+     }
  }
  
- impl Window {
+--- a/src/platform_impl/linux/wayland/window/shell.rs
++++ b/src/platform_impl/linux/wayland/window/shell.rs
+@@ -0,0 +1,237 @@
++//! purple-winit: the role of a window's surface, an xdg toplevel (a normal
++//! window) or a wlr layer surface (a panel, wallpaper, launcher or overlay).
++//!
++//! The window code was written for xdg toplevels. [`ShellSurface`] has the
++//! same methods as sctk's `Window`; on a layer surface the ones that only mean
++//! something for a toplevel (title, maximize, interactive move, ...) do
++//! nothing.
++
++use std::num::NonZeroU32;
++
++use sctk::reexports::client::protocol::wl_output::WlOutput;
++use sctk::reexports::client::protocol::wl_seat::WlSeat;
++use sctk::reexports::client::protocol::wl_surface::WlSurface;
++use sctk::reexports::client::Proxy;
++use sctk::reexports::protocols::xdg::shell::client::xdg_toplevel::{ResizeEdge, XdgToplevel};
++use sctk::shell::wlr_layer::{
++    Anchor as SctkAnchor, KeyboardInteractivity as SctkKeyboard, Layer as SctkLayer, LayerSurface,
++    SurfaceKind,
++};
++use sctk::shell::xdg::window::{DecorationMode, Window};
++use sctk::shell::xdg::XdgSurface;
++use sctk::shell::WaylandSurface;
++
++use crate::dpi::{LogicalSize, PhysicalSize};
++use crate::platform::wayland::{
++    Anchor, ExclusiveZone, KeyboardInteractivity, Layer, LayerShellAttributes,
++};
++
++#[derive(Debug, Clone)]
++pub enum ShellSurface {
++    Xdg(Window),
++    Layer(LayerSurface),
++}
++
++impl ShellSurface {
++    pub fn wl_surface(&self) -> &WlSurface {
++        match self {
++            Self::Xdg(window) => window.wl_surface(),
++            Self::Layer(layer) => layer.wl_surface(),
++        }
++    }
++
++    pub fn xdg(&self) -> Option<&Window> {
++        match self {
++            Self::Xdg(window) => Some(window),
++            Self::Layer(_) => None,
++        }
++    }
++
++    pub fn layer(&self) -> Option<&LayerSurface> {
++        match self {
++            Self::Xdg(_) => None,
++            Self::Layer(layer) => Some(layer),
++        }
++    }
++
++    pub fn xdg_toplevel(&self) -> Option<&XdgToplevel> {
++        self.xdg().map(|window| window.xdg_toplevel())
++    }
++
++    pub fn ack_configure(&self, serial: u32) {
++        match self {
++            Self::Xdg(window) => window.xdg_surface().ack_configure(serial),
++            Self::Layer(layer) => layer.ack_configure(serial),
++        }
++    }
++
++    pub fn commit(&self) {
++        self.wl_surface().commit();
++    }
++
++    pub fn set_buffer_scale(&self, scale: u32) -> Result<(), sctk::shell::Unsupported> {
++        match self {
++            Self::Xdg(window) => window.set_buffer_scale(scale),
++            Self::Layer(layer) => layer.set_buffer_scale(scale),
++        }
++    }
++
++    pub fn set_window_geometry(&self, x: i32, y: i32, width: i32, height: i32) {
++        if let Some(window) = self.xdg() {
++            window.xdg_surface().set_window_geometry(x, y, width, height);
++        }
++    }
++
++    pub fn set_title(&self, title: impl Into<String>) {
++        if let Some(window) = self.xdg() {
++            window.set_title(title);
++        }
++    }
++
++    pub fn set_app_id(&self, app_id: impl Into<String>) {
++        if let Some(window) = self.xdg() {
++            window.set_app_id(app_id);
++        }
++    }
++
++    pub fn set_min_size(&self, size: Option<(u32, u32)>) {
++        if let Some(window) = self.xdg() {
++            window.set_min_size(size);
++        }
++    }
++
++    pub fn set_max_size(&self, size: Option<(u32, u32)>) {
++        if let Some(window) = self.xdg() {
++            window.set_max_size(size);
++        }
++    }
++
++    pub fn set_minimized(&self) {
++        if let Some(window) = self.xdg() {
++            window.set_minimized();
++        }
++    }
++
++    pub fn set_maximized(&self) {
++        if let Some(window) = self.xdg() {
++            window.set_maximized();
++        }
++    }
++
++    pub fn unset_maximized(&self) {
++        if let Some(window) = self.xdg() {
++            window.unset_maximized();
++        }
++    }
++
++    pub fn set_fullscreen(&self, output: Option<&WlOutput>) {
++        if let Some(window) = self.xdg() {
++            window.set_fullscreen(output);
++        }
++    }
++
++    pub fn unset_fullscreen(&self) {
++        if let Some(window) = self.xdg() {
++            window.unset_fullscreen();
++        }
++    }
++
++    pub fn request_decoration_mode(&self, mode: Option<DecorationMode>) {
++        if let Some(window) = self.xdg() {
++            window.request_decoration_mode(mode);
++        }
++    }
++
++    pub fn resize(&self, seat: &WlSeat, serial: u32, edge: ResizeEdge) {
++        if let Some(window) = self.xdg() {
++            window.resize(seat, serial, edge);
++        }
++    }
++
++    pub fn move_(&self, seat: &WlSeat, serial: u32) {
++        if let Some(window) = self.xdg() {
++            window.move_(seat, serial);
++        }
++    }
++
++    pub fn show_window_menu(&self, seat: &WlSeat, serial: u32, position: (i32, i32)) {
++        if let Some(window) = self.xdg() {
++            window.show_window_menu(seat, serial, position);
++        }
++    }
++}
++
++/// A layer surface's settings, kept so they can be sent again in logical
++/// pixels when the scale factor changes.
++#[derive(Debug, Clone)]
++pub struct LayerState {
++    pub attributes: LayerShellAttributes,
++    /// The size asked for, in physical pixels; 0 lets the compositor pick
++    /// (stretched between opposite anchors).
++    pub requested_size: PhysicalSize<u32>,
++}
++
++impl LayerState {
++    /// Sends every setting to the compositor, converted to logical pixels.
++    /// Like all layer-surface state it applies with the next commit.
++    pub fn apply(&self, layer: &LayerSurface, scale: f64, size: LogicalSize<u32>) {
++        let a = &self.attributes;
++        let logical = |px: i32| (px as f64 / scale).round() as i32;
++        let version = match layer.kind() {
++            SurfaceKind::Wlr(wlr) => wlr.version(),
++            _ => 1,
++        };
++        // Changing the layer needs version 2; before that it is fixed at creation.
++        if version >= 2 {
++            layer.set_layer(sctk_layer(a.layer));
++        }
++        layer.set_anchor(SctkAnchor::from_bits_truncate(a.anchor.bits()));
++        let requested = self.requested_size;
++        layer.set_size(
++            logical(requested.width as i32) as u32,
++            logical(requested.height as i32) as u32,
++        );
++        let [top, right, bottom, left] = a.margin;
++        layer.set_margin(logical(top), logical(right), logical(bottom), logical(left));
++        layer.set_keyboard_interactivity(match a.keyboard_interactivity {
++            KeyboardInteractivity::None => SctkKeyboard::None,
++            KeyboardInteractivity::Exclusive => SctkKeyboard::Exclusive,
++            // `on_demand` is new in version 4.
++            KeyboardInteractivity::OnDemand if version >= 4 => SctkKeyboard::OnDemand,
++            KeyboardInteractivity::OnDemand => SctkKeyboard::None,
++        });
++        layer.set_exclusive_zone(match a.exclusive_zone {
++            ExclusiveZone::Auto => auto_exclusive_zone(a.anchor, size),
++            ExclusiveZone::Exact(px) => logical(px as i32).max(0),
++            ExclusiveZone::None => 0,
++            ExclusiveZone::Ignore => -1,
++        });
++    }
++}
++
++pub fn sctk_layer(layer: Layer) -> SctkLayer {
++    match layer {
++        Layer::Background => SctkLayer::Background,
++        Layer::Bottom => SctkLayer::Bottom,
++        Layer::Top => SctkLayer::Top,
++        Layer::Overlay => SctkLayer::Overlay,
++    }
++}
++
++/// The exclusive zone a bar along one edge needs: its thickness. Anchored to
++/// one edge (alone or with both of its neighbours) the surface reserves its
++/// size across that edge; anchored any other way, nothing.
++fn auto_exclusive_zone(anchor: Anchor, size: LogicalSize<u32>) -> i32 {
++    let vertical = anchor.contains(Anchor::TOP) != anchor.contains(Anchor::BOTTOM);
++    let horizontal = anchor.contains(Anchor::LEFT) != anchor.contains(Anchor::RIGHT);
++    match (vertical, horizontal) {
++        (true, false) => size.height as i32,
++        (false, true) => size.width as i32,
++        _ => 0,
++    }
++}
++
++/// A layer configure as a window configure: 0 means "pick your own size".
++pub fn layer_configure_size(width: u32, height: u32) -> (Option<NonZeroU32>, Option<NonZeroU32>) {
++    (NonZeroU32::new(width), NonZeroU32::new(height))
++}
 --- a/src/platform_impl/linux/wayland/window/state.rs
 +++ b/src/platform_impl/linux/wayland/window/state.rs
+@@ -22,9 +22,7 @@
+ 
+ use sctk::compositor::{CompositorState, Region, SurfaceData, SurfaceDataExt};
+ use sctk::seat::pointer::{PointerDataExt, ThemedPointer};
+-use sctk::shell::xdg::window::{DecorationMode, Window, WindowConfigure};
+-use sctk::shell::xdg::XdgSurface;
+-use sctk::shell::WaylandSurface;
++use sctk::shell::xdg::window::{DecorationMode, WindowConfigure};
+ use sctk::shm::slot::SlotPool;
+ use sctk::shm::Shm;
+ use sctk::subcompositor::SubcompositorState;
+@@ -39,6 +37,8 @@
+ use crate::platform_impl::{PlatformCustomCursor, WindowId};
+ use crate::window::{CursorGrabMode, CursorIcon, ImePurpose, ResizeDirection, Theme};
+ 
++use super::shell::{LayerState, ShellSurface};
++
+ use crate::platform_impl::wayland::seat::{
+     PointerConstraintsState, WinitPointerData, WinitPointerDataExt, ZwpTextInputV3Ext,
+ };
 @@ -141,6 +141,14 @@
      /// The state of the frame callback.
      frame_callback_state: FrameCallbackState,
@@ -119,7 +693,30 @@
      viewport: Option<WpViewport>,
      fractional_scale: Option<WpFractionalScaleV1>,
      blur: Option<OrgKdeKwinBlur>,
-@@ -214,6 +222,8 @@
+@@ -152,7 +160,12 @@
+     has_pending_move: Option<u32>,
+ 
+     /// The underlying SCTK window.
+-    pub window: Window,
++    // purple-winit: or layer surface.
++    pub window: ShellSurface,
++
++    /// purple-winit: a layer surface's settings, to send again when the scale
++    /// factor changes.
++    pub layer: Option<LayerState>,
+ 
+     // NOTE: The spec says that destroying parent(`window` in our case), will unmap the
+     // subsurfaces. Thus to achieve atomic unmap of the client, drop the decorations
+@@ -169,7 +182,7 @@
+         queue_handle: &QueueHandle<WinitState>,
+         winit_state: &WinitState,
+         initial_size: Size,
+-        window: Window,
++        window: ShellSurface,
+         theme: Option<Theme>,
+     ) -> Self {
+         let compositor = winit_state.compositor_state.clone();
+@@ -214,12 +227,15 @@
              size: initial_size.to_logical(1.),
              stateless_size: initial_size.to_logical(1.),
              initial_size: Some(initial_size),
@@ -128,7 +725,14 @@
              text_inputs: Vec::new(),
              theme,
              title: String::default(),
-@@ -264,6 +274,7 @@
+             transparent: false,
+             viewport,
+             window,
++            layer: None,
+         }
+     }
+ 
+@@ -264,6 +280,7 @@
      pub fn configure(
          &mut self,
          configure: WindowConfigure,
@@ -136,7 +740,25 @@
          shm: &Shm,
          subcompositor: &Option<Arc<SubcompositorState>>,
      ) -> bool {
-@@ -394,12 +405,98 @@
+@@ -275,13 +292,15 @@
+             self.stateless_size = self.size;
+         }
+ 
+-        if let Some(subcompositor) = subcompositor.as_ref().filter(|_| {
++        // purple-winit: only xdg windows have decorations.
++        let xdg_window = self.window.xdg().cloned();
++        if let Some((subcompositor, xdg_window)) = subcompositor.as_ref().zip(xdg_window).filter(|_| {
+             configure.decoration_mode == DecorationMode::Client
+                 && self.frame.is_none()
+                 && !self.csd_fails
+         }) {
+             match WinitFrame::new(
+-                &self.window,
++                &xdg_window,
+                 shm,
+                 #[cfg(feature = "sctk-adwaita")]
+                 self.compositor.clone(),
+@@ -394,12 +413,98 @@
          // NOTE: Set the configure before doing a resize, since we query it during it.
          self.last_configure = Some(configure);
  
@@ -159,7 +781,7 @@
 +            }
 +            self.limit_pending_sizes();
 +        } else {
-+            self.window.xdg_surface().ack_configure(serial);
++            self.window.ack_configure(serial);
 +            self.flush_pending_sizes();
 +        }
 +        resized
@@ -199,7 +821,7 @@
 +        let logical = self.pending_sizes[index].1;
 +        self.pending_sizes.drain(..=index);
 +        if let Some(serial) = serial {
-+            self.window.xdg_surface().ack_configure(serial);
++            self.window.ack_configure(serial);
 +        }
 +        self.apply_surface_state(logical);
 +        // purple-winit: draw the resized decorations now. Their subsurfaces are
@@ -227,19 +849,64 @@
 +    fn flush_pending_sizes(&mut self) {
 +        if self.pending_sizes.is_empty() {
 +            return;
-         }
-+        if let Some(serial) = self.pending_sizes.iter().rev().find_map(|(serial, _)| *serial) {
-+            self.window.xdg_surface().ack_configure(serial);
 +        }
++        if let Some(serial) = self.pending_sizes.iter().rev().find_map(|(serial, _)| *serial) {
++            self.window.ack_configure(serial);
+         }
 +        self.pending_sizes.clear();
 +        self.apply_surface_state(self.size);
      }
  
      /// Compute the bounds for the inner size of the surface.
-@@ -686,19 +783,32 @@
+@@ -430,7 +535,10 @@
+ 
+     /// Start interacting drag resize.
+     pub fn drag_resize_window(&self, direction: ResizeDirection) -> Result<(), ExternalError> {
+-        let xdg_toplevel = self.window.xdg_toplevel();
++        // purple-winit: a layer surface can't be resized interactively.
++        let Some(xdg_toplevel) = self.window.xdg_toplevel() else {
++            return Ok(());
++        };
+ 
+         // TODO(kchibisov) handle touch serials.
+         self.apply_on_pointer(|_, data| {
+@@ -444,7 +552,10 @@
+ 
+     /// Start the window drag.
+     pub fn drag_window(&self) -> Result<(), ExternalError> {
+-        let xdg_toplevel = self.window.xdg_toplevel();
++        // purple-winit: a layer surface can't be moved interactively.
++        let Some(xdg_toplevel) = self.window.xdg_toplevel() else {
++            return Ok(());
++        };
+         // TODO(kchibisov) handle touch serials.
+         self.apply_on_pointer(|_, data| {
+             let serial = data.latest_button_serial();
+@@ -670,6 +781,13 @@
+ 
+     /// Try to resize the window when the user can do so.
+     pub fn request_inner_size(&mut self, inner_size: Size) -> PhysicalSize<u32> {
++        // purple-winit: a layer surface asks the compositor, which answers with a
++        // configure.
++        if let Some(layer) = self.layer.as_mut() {
++            layer.requested_size = inner_size.to_physical(self.scale_factor);
++            self.apply_layer_state();
++            return logical_to_physical_rounded(self.inner_size(), self.scale_factor());
++        }
+         if self.last_configure.as_ref().map(Self::is_stateless).unwrap_or(true) {
+             self.resize(inner_size.to_logical(self.scale_factor()))
+         }
+@@ -686,26 +804,46 @@
              self.stateless_size = inner_size;
          }
  
++        // purple-winit: an automatic exclusive zone follows the size.
++        if self.layer.as_ref().is_some_and(|layer| {
++            layer.attributes.exclusive_zone == crate::platform::wayland::ExclusiveZone::Auto
++        }) {
++            self.apply_layer_state();
++        }
++
 +        // purple-winit: with synchronized resizing the rest waits for a buffer of
 +        // this size (`pre_present_notify_for_size`).
 +        if self.synchronized_resize {
@@ -273,7 +940,15 @@
          };
  
          // Reload the hint.
-@@ -715,7 +825,7 @@
+         self.reload_transparency_hint();
+ 
+         // Set the window geometry.
+-        self.window.xdg_surface().set_window_geometry(
++        self.window.set_window_geometry(
+             x,
+             y,
+             outer_size.width as i32,
+@@ -715,7 +853,7 @@
          // Update the target viewport, this is used if and only if fractional scaling is in use.
          if let Some(viewport) = self.viewport.as_ref() {
              // Set inner size without the borders.
@@ -282,3 +957,29 @@
          }
      }
  
+@@ -1075,6 +1213,25 @@
+         if let Some(frame) = self.frame.as_mut() {
+             frame.set_scaling_factor(scale_factor);
+         }
++
++        // purple-winit: layer settings are in logical pixels.
++        self.apply_layer_state();
++    }
++
++    /// purple-winit: change a layer surface's settings.
++    pub fn set_layer_shell(&mut self, attributes: crate::platform::wayland::LayerShellAttributes) {
++        if let Some(layer) = self.layer.as_mut() {
++            layer.attributes = attributes;
++            self.apply_layer_state();
++        }
++    }
++
++    /// purple-winit: send a layer surface's settings for the current scale and
++    /// size. Nothing for an xdg window.
++    pub fn apply_layer_state(&self) {
++        if let (Some(state), Some(layer)) = (self.layer.as_ref(), self.window.layer()) {
++            state.apply(layer, self.scale_factor, self.size);
++        }
+     }
+ 
+     /// Make window background blurred

@@ -22,9 +22,7 @@ use sctk::reexports::protocols::xdg::shell::client::xdg_toplevel::ResizeEdge as 
 
 use sctk::compositor::{CompositorState, Region, SurfaceData, SurfaceDataExt};
 use sctk::seat::pointer::{PointerDataExt, ThemedPointer};
-use sctk::shell::xdg::window::{DecorationMode, Window, WindowConfigure};
-use sctk::shell::xdg::XdgSurface;
-use sctk::shell::WaylandSurface;
+use sctk::shell::xdg::window::{DecorationMode, WindowConfigure};
 use sctk::shm::slot::SlotPool;
 use sctk::shm::Shm;
 use sctk::subcompositor::SubcompositorState;
@@ -38,6 +36,8 @@ use crate::platform_impl::wayland::types::cursor::{CustomCursor, SelectedCursor}
 use crate::platform_impl::wayland::types::kwin_blur::KWinBlurManager;
 use crate::platform_impl::{PlatformCustomCursor, WindowId};
 use crate::window::{CursorGrabMode, CursorIcon, ImePurpose, ResizeDirection, Theme};
+
+use super::shell::{LayerState, ShellSurface};
 
 use crate::platform_impl::wayland::seat::{
     PointerConstraintsState, WinitPointerData, WinitPointerDataExt, ZwpTextInputV3Ext,
@@ -160,7 +160,12 @@ pub struct WindowState {
     has_pending_move: Option<u32>,
 
     /// The underlying SCTK window.
-    pub window: Window,
+    // purple-winit: or layer surface.
+    pub window: ShellSurface,
+
+    /// purple-winit: a layer surface's settings, to send again when the scale
+    /// factor changes.
+    pub layer: Option<LayerState>,
 
     // NOTE: The spec says that destroying parent(`window` in our case), will unmap the
     // subsurfaces. Thus to achieve atomic unmap of the client, drop the decorations
@@ -177,7 +182,7 @@ impl WindowState {
         queue_handle: &QueueHandle<WinitState>,
         winit_state: &WinitState,
         initial_size: Size,
-        window: Window,
+        window: ShellSurface,
         theme: Option<Theme>,
     ) -> Self {
         let compositor = winit_state.compositor_state.clone();
@@ -230,6 +235,7 @@ impl WindowState {
             transparent: false,
             viewport,
             window,
+            layer: None,
         }
     }
 
@@ -286,13 +292,15 @@ impl WindowState {
             self.stateless_size = self.size;
         }
 
-        if let Some(subcompositor) = subcompositor.as_ref().filter(|_| {
+        // purple-winit: only xdg windows have decorations.
+        let xdg_window = self.window.xdg().cloned();
+        if let Some((subcompositor, xdg_window)) = subcompositor.as_ref().zip(xdg_window).filter(|_| {
             configure.decoration_mode == DecorationMode::Client
                 && self.frame.is_none()
                 && !self.csd_fails
         }) {
             match WinitFrame::new(
-                &self.window,
+                &xdg_window,
                 shm,
                 #[cfg(feature = "sctk-adwaita")]
                 self.compositor.clone(),
@@ -423,7 +431,7 @@ impl WindowState {
             }
             self.limit_pending_sizes();
         } else {
-            self.window.xdg_surface().ack_configure(serial);
+            self.window.ack_configure(serial);
             self.flush_pending_sizes();
         }
         resized
@@ -463,7 +471,7 @@ impl WindowState {
         let logical = self.pending_sizes[index].1;
         self.pending_sizes.drain(..=index);
         if let Some(serial) = serial {
-            self.window.xdg_surface().ack_configure(serial);
+            self.window.ack_configure(serial);
         }
         self.apply_surface_state(logical);
         // purple-winit: draw the resized decorations now. Their subsurfaces are
@@ -493,7 +501,7 @@ impl WindowState {
             return;
         }
         if let Some(serial) = self.pending_sizes.iter().rev().find_map(|(serial, _)| *serial) {
-            self.window.xdg_surface().ack_configure(serial);
+            self.window.ack_configure(serial);
         }
         self.pending_sizes.clear();
         self.apply_surface_state(self.size);
@@ -527,7 +535,10 @@ impl WindowState {
 
     /// Start interacting drag resize.
     pub fn drag_resize_window(&self, direction: ResizeDirection) -> Result<(), ExternalError> {
-        let xdg_toplevel = self.window.xdg_toplevel();
+        // purple-winit: a layer surface can't be resized interactively.
+        let Some(xdg_toplevel) = self.window.xdg_toplevel() else {
+            return Ok(());
+        };
 
         // TODO(kchibisov) handle touch serials.
         self.apply_on_pointer(|_, data| {
@@ -541,7 +552,10 @@ impl WindowState {
 
     /// Start the window drag.
     pub fn drag_window(&self) -> Result<(), ExternalError> {
-        let xdg_toplevel = self.window.xdg_toplevel();
+        // purple-winit: a layer surface can't be moved interactively.
+        let Some(xdg_toplevel) = self.window.xdg_toplevel() else {
+            return Ok(());
+        };
         // TODO(kchibisov) handle touch serials.
         self.apply_on_pointer(|_, data| {
             let serial = data.latest_button_serial();
@@ -767,6 +781,13 @@ impl WindowState {
 
     /// Try to resize the window when the user can do so.
     pub fn request_inner_size(&mut self, inner_size: Size) -> PhysicalSize<u32> {
+        // purple-winit: a layer surface asks the compositor, which answers with a
+        // configure.
+        if let Some(layer) = self.layer.as_mut() {
+            layer.requested_size = inner_size.to_physical(self.scale_factor);
+            self.apply_layer_state();
+            return logical_to_physical_rounded(self.inner_size(), self.scale_factor());
+        }
         if self.last_configure.as_ref().map(Self::is_stateless).unwrap_or(true) {
             self.resize(inner_size.to_logical(self.scale_factor()))
         }
@@ -781,6 +802,13 @@ impl WindowState {
         // Update the stateless size.
         if Some(true) == self.last_configure.as_ref().map(Self::is_stateless) {
             self.stateless_size = inner_size;
+        }
+
+        // purple-winit: an automatic exclusive zone follows the size.
+        if self.layer.as_ref().is_some_and(|layer| {
+            layer.attributes.exclusive_zone == crate::platform::wayland::ExclusiveZone::Auto
+        }) {
+            self.apply_layer_state();
         }
 
         // purple-winit: with synchronized resizing the rest waits for a buffer of
@@ -815,7 +843,7 @@ impl WindowState {
         self.reload_transparency_hint();
 
         // Set the window geometry.
-        self.window.xdg_surface().set_window_geometry(
+        self.window.set_window_geometry(
             x,
             y,
             outer_size.width as i32,
@@ -1184,6 +1212,25 @@ impl WindowState {
 
         if let Some(frame) = self.frame.as_mut() {
             frame.set_scaling_factor(scale_factor);
+        }
+
+        // purple-winit: layer settings are in logical pixels.
+        self.apply_layer_state();
+    }
+
+    /// purple-winit: change a layer surface's settings.
+    pub fn set_layer_shell(&mut self, attributes: crate::platform::wayland::LayerShellAttributes) {
+        if let Some(layer) = self.layer.as_mut() {
+            layer.attributes = attributes;
+            self.apply_layer_state();
+        }
+    }
+
+    /// purple-winit: send a layer surface's settings for the current scale and
+    /// size. Nothing for an xdg window.
+    pub fn apply_layer_state(&self) {
+        if let (Some(state), Some(layer)) = (self.layer.as_ref(), self.window.layer()) {
+            state.apply(layer, self.scale_factor, self.size);
         }
     }
 

@@ -42,6 +42,9 @@ impl NativeWindow {
 		if let Some(min) = config.min_size {
 			attributes = attributes.with_min_inner_size(PhysicalSize::new(min.width, min.height));
 		}
+		if let Some(layer_shell) = &config.layer_shell {
+			attributes = with_layer_shell(event_loop, attributes, layer_shell)?;
+		}
 
 		// WebGL2: the GPU was set up on its own canvas; the first window takes it over.
 		#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
@@ -143,6 +146,31 @@ impl NativeWindow {
 	pub(crate) fn size(&self) -> (u32, u32) {
 		(self.surface_config.width, self.surface_config.height)
 	}
+}
+
+/// Makes the window a layer surface (purple-winit's patch), on Wayland only.
+#[cfg(free_unix)]
+fn with_layer_shell(
+	event_loop: &ActiveEventLoop,
+	attributes: winit::window::WindowAttributes,
+	layer_shell: &super::layer::LayerShell,
+) -> Result<winit::window::WindowAttributes> {
+	use winit::platform::wayland::{ActiveEventLoopExtWayland, WindowAttributesExtWayland};
+	if !event_loop.is_wayland() {
+		return Err(Error::Window(
+			"layer surfaces need Wayland (this app is running on X11)".into(),
+		));
+	}
+	Ok(attributes.with_layer_shell(super::layer::to_winit(layer_shell)))
+}
+
+#[cfg(not(free_unix))]
+fn with_layer_shell(
+	_: &ActiveEventLoop,
+	_: winit::window::WindowAttributes,
+	_: &super::layer::LayerShell,
+) -> Result<winit::window::WindowAttributes> {
+	Err(Error::Window("layer surfaces need Wayland".into()))
 }
 
 /// Tell winit a frame of `width`x`height` is about to be presented. On Wayland

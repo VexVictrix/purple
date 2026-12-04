@@ -11,8 +11,7 @@ use sctk::reexports::client::{Proxy, QueueHandle};
 
 use sctk::compositor::{CompositorState, Region, SurfaceData};
 use sctk::reexports::protocols::xdg::activation::v1::client::xdg_activation_v1::XdgActivationV1;
-use sctk::shell::xdg::window::{Window as SctkWindow, WindowDecorations};
-use sctk::shell::WaylandSurface;
+use sctk::shell::xdg::window::WindowDecorations;
 
 use tracing::warn;
 
@@ -34,14 +33,18 @@ use super::state::WinitState;
 use super::types::xdg_activation::XdgActivationTokenData;
 use super::{ActiveEventLoop, WaylandError, WindowId};
 
+pub(crate) mod shell;
 pub(crate) mod state;
+
+use shell::{LayerState, ShellSurface};
 
 pub use state::WindowState;
 
 /// The Wayland window.
 pub struct Window {
     /// Reference to the underlying SCTK window.
-    window: SctkWindow,
+    // purple-winit: or layer surface.
+    window: ShellSurface,
 
     /// Window id.
     window_id: WindowId,
@@ -104,8 +107,29 @@ impl Window {
             WindowDecorations::RequestClient
         };
 
-        let window =
-            state.xdg_shell.create_window(surface.clone(), default_decorations, &queue_handle);
+        // purple-winit: a layer surface instead of a window, when asked for.
+        let layer_attributes = attributes.platform_specific.layer_shell.clone();
+        let window = match &layer_attributes {
+            Some(layer) => {
+                let Some(layer_shell) = state.layer_shell.as_ref() else {
+                    return Err(os_error!(OsError::Misc(
+                        "the compositor doesn't support layer surfaces (zwlr_layer_shell_v1)"
+                    )));
+                };
+                ShellSurface::Layer(layer_shell.create_layer_surface(
+                    &queue_handle,
+                    surface.clone(),
+                    shell::sctk_layer(layer.layer),
+                    Some(layer.namespace.clone()),
+                    None,
+                ))
+            },
+            None => ShellSurface::Xdg(state.xdg_shell.create_window(
+                surface.clone(),
+                default_decorations,
+                &queue_handle,
+            )),
+        };
 
         let mut window_state = WindowState::new(
             event_loop_window_target.connection.clone(),
@@ -115,6 +139,15 @@ impl Window {
             window.clone(),
             attributes.preferred_theme,
         );
+
+        // purple-winit: the layer surface's anchors, size and so on, before the
+        // initial commit. The scale isn't known yet (1); they are sent again when
+        // it is.
+        if let Some(attributes) = layer_attributes {
+            window_state.layer =
+                Some(LayerState { attributes, requested_size: size.to_physical(1.) });
+            window_state.apply_layer_state();
+        }
 
         // Set transparency hint.
         window_state.set_transparent(attributes.transparent);
@@ -233,7 +266,8 @@ impl Window {
     }
 
     pub(crate) fn xdg_toplevel(&self) -> Option<NonNull<c_void>> {
-        NonNull::new(self.window.xdg_toplevel().id().as_ptr().cast())
+        // purple-winit: `None` for a layer surface.
+        NonNull::new(self.window.xdg_toplevel()?.id().as_ptr().cast())
     }
 
     /// purple-winit: see `WindowExtWayland::set_synchronized_resize`.
@@ -242,6 +276,13 @@ impl Window {
     }
 
     /// purple-winit: see `WindowExtWayland::pre_present_notify_for_size`.
+    /// purple-winit: see `WindowExtWayland::set_layer_shell`.
+    pub(crate) fn set_layer_shell(&self, attributes: crate::platform::wayland::LayerShellAttributes) {
+        self.window_state.lock().unwrap().set_layer_shell(attributes);
+        // Applies with the next commit.
+        self.request_redraw();
+    }
+
     pub(crate) fn pre_present_notify_for_size(&self, size: PhysicalSize<u32>) {
         self.window_state.lock().unwrap().pre_present_notify_for_size(size);
     }

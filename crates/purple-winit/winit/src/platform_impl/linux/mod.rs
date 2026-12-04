@@ -73,6 +73,9 @@ impl ApplicationName {
 pub struct PlatformSpecificWindowAttributes {
     pub name: Option<ApplicationName>,
     pub activation_token: Option<ActivationToken>,
+    /// purple-winit: open as a layer surface (Wayland only).
+    #[cfg(wayland_platform)]
+    pub layer_shell: Option<crate::platform::wayland::LayerShellAttributes>,
     #[cfg(x11_platform)]
     pub x11: X11WindowAttributes,
 }
@@ -96,6 +99,8 @@ impl Default for PlatformSpecificWindowAttributes {
         Self {
             name: None,
             activation_token: None,
+            #[cfg(wayland_platform)]
+            layer_shell: None,
             #[cfg(x11_platform)]
             x11: X11WindowAttributes {
                 visual_id: None,

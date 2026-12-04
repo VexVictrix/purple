@@ -17,6 +17,9 @@ use sctk::registry::{ProvidesRegistryState, RegistryState};
 use sctk::seat::pointer::ThemedPointer;
 use sctk::seat::SeatState;
 use sctk::shell::xdg::window::{Window, WindowConfigure, WindowHandler};
+use sctk::shell::wlr_layer::{
+    LayerShell, LayerShellHandler, LayerSurface, LayerSurfaceConfigure,
+};
 use sctk::shell::xdg::XdgShell;
 use sctk::shell::WaylandSurface;
 use sctk::shm::slot::SlotPool;
@@ -62,6 +65,10 @@ pub struct WinitState {
 
     /// The XDG shell that is used for windows.
     pub xdg_shell: XdgShell,
+
+    /// purple-winit: the layer shell, for windows that are layer surfaces. `None`
+    /// when the compositor has none.
+    pub layer_shell: Option<LayerShell>,
 
     /// The currently present windows.
     pub windows: RefCell<AHashMap<WindowId, Arc<Mutex<WindowState>>>>,
@@ -168,6 +175,7 @@ impl WinitState {
             custom_cursor_pool,
 
             xdg_shell: XdgShell::bind(globals, queue_handle).map_err(WaylandError::Bind)?,
+            layer_shell: LayerShell::bind(globals, queue_handle).ok(),
             xdg_activation: XdgActivationState::bind(globals, queue_handle).ok(),
 
             windows: Default::default(),
@@ -271,8 +279,36 @@ impl WindowHandler for WinitState {
         configure: WindowConfigure,
         serial: u32,
     ) {
-        let window_id = super::make_wid(window.wl_surface());
+        self.configure_window(super::make_wid(window.wl_surface()), configure, serial);
+    }
+}
 
+// purple-winit: a layer surface is configured and closed like a window.
+impl LayerShellHandler for WinitState {
+    fn closed(&mut self, _: &Connection, _: &QueueHandle<Self>, layer: &LayerSurface) {
+        let window_id = super::make_wid(layer.wl_surface());
+        Self::queue_close(&mut self.window_compositor_updates, window_id);
+    }
+
+    fn configure(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        layer: &LayerSurface,
+        configure: LayerSurfaceConfigure,
+        serial: u32,
+    ) {
+        let (width, height) = configure.new_size;
+        let configure = WindowConfigure::from_size(super::window::shell::layer_configure_size(
+            width, height,
+        ));
+        self.configure_window(super::make_wid(layer.wl_surface()), configure, serial);
+    }
+}
+
+impl WinitState {
+    /// purple-winit: shared by xdg windows and layer surfaces.
+    fn configure_window(&mut self, window_id: WindowId, configure: WindowConfigure, serial: u32) {
         let pos = if let Some(pos) =
             self.window_compositor_updates.iter().position(|update| update.window_id == window_id)
         {
@@ -432,4 +468,5 @@ sctk::delegate_output!(WinitState);
 sctk::delegate_registry!(WinitState);
 sctk::delegate_shm!(WinitState);
 sctk::delegate_xdg_shell!(WinitState);
+sctk::delegate_layer!(WinitState);
 sctk::delegate_xdg_window!(WinitState);

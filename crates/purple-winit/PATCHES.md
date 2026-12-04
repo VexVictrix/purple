@@ -8,6 +8,9 @@ Patched copies of two crates, used by the whole workspace through
 | `winit` | 0.30.13 | [`patches/winit-0.30.13.patch`](patches/winit-0.30.13.patch) |
 | `smithay-client-toolkit` | 0.19.2 | [`patches/smithay-client-toolkit-0.19.2.patch`](patches/smithay-client-toolkit-0.19.2.patch) |
 
+They do two things: [synchronized resize](#what-it-fixes-synchronized-resize-on-wayland)
+and [layer surfaces](#what-it-adds-layer-surfaces-on-wayland).
+
 Each directory is the crate as published on crates.io (minus `Cargo.lock` and
 the `.cargo_*` files) with its patch applied. Every changed line is marked
 `purple-winit`.
@@ -91,6 +94,64 @@ user is winit.
   `WindowExtWayland::pre_present_notify_for_size`. On an X11 window they are a
   no-op and `pre_present_notify` respectively.
 
+## What it adds: layer surfaces on Wayland
+
+A *layer surface* (protocol `zwlr_layer_shell_v1`) is a surface that belongs
+to a monitor instead of being a window: a panel, dock, wallpaper, launcher or
+overlay. It is anchored to monitor edges, lives on one of four layers
+(background, bottom, top, overlay) and can reserve part of the screen (its
+exclusive zone). Stock winit only makes xdg toplevels (normal windows). The
+patch lets a winit window have the layer-surface role instead, so everything
+else winit and purple do with a window (input, scale, frame callbacks,
+synchronized resize) works unchanged.
+
+### smithay-client-toolkit
+
+- `src/shell/wlr_layer/dispatch.rs`: removed the `ack_configure` call in the
+  layer surface's configure handler, as for xdg windows above. winit acks it.
+- `src/shell/wlr_layer/mod.rs`: new `LayerSurface::ack_configure`.
+- `src/shell/xdg/window/mod.rs`: new `WindowConfigure::from_size`, so winit
+  can turn a layer configure (only a size) into the window configure its
+  resize code expects. `WindowConfigure` is `#[non_exhaustive]`, so it can't
+  be built outside sctk otherwise.
+
+### winit
+
+- `platform/wayland.rs`: the API.
+  - `WindowAttributesExtWayland::with_layer_shell(LayerShellAttributes)`
+    opens the window as a layer surface.
+  - `WindowExtWayland::set_layer_shell` changes its settings later.
+  - New types `LayerShellAttributes`, `Layer`, `Anchor`, `ExclusiveZone`,
+    `KeyboardInteractivity`.
+
+  Sizes, margins and exclusive zones are physical pixels, like purple's.
+  The protocol wants logical pixels, so winit converts them with the
+  window's scale factor and sends them again when it changes.
+  `ExclusiveZone::Auto` reserves the surface's thickness when it is anchored
+  along one edge, and follows its size.
+- `platform_impl/linux/mod.rs`: `PlatformSpecificWindowAttributes::layer_shell`.
+- `platform_impl/linux/wayland/window/shell.rs` (new): `ShellSurface`, an
+  xdg window or a layer surface. It has the methods of sctk's `Window` that
+  winit calls; on a layer surface those that only make sense for a toplevel
+  (title, app id, min/max size, maximize, fullscreen, decorations,
+  interactive move and resize, window menu) do nothing. Also `LayerState`,
+  the settings kept for sending again.
+- `platform_impl/linux/wayland/window/mod.rs`: `Window::new` creates a layer
+  surface when the attributes ask for one, and fails if the compositor has no
+  layer shell (GNOME). The settings are sent before the initial commit.
+- `platform_impl/linux/wayland/window/state.rs`: the window's `window` field
+  is a `ShellSurface`. Acks go through `ShellSurface::ack_configure`; window
+  geometry and decorations are skipped for layer surfaces;
+  `request_inner_size` on a layer surface asks the compositor (`set_size`)
+  and waits for its configure.
+- `platform_impl/linux/wayland/state.rs`: binds the layer shell if the
+  compositor has it, and implements `LayerShellHandler`: a configure goes
+  through the same code as a window's (`configure_window`), `closed` becomes
+  a close request.
+
+Not done yet: choosing the output (layer surfaces go where the compositor
+puts them) and popups (menus) from a layer surface.
+
 ## How purple uses it
 
 - `crates/purple-app/src/window/native.rs`: turns on synchronized resize when it opens
@@ -98,6 +159,11 @@ user is winit.
   `crates/purple-app/build.rs`.
 - `present_notify` in the same file calls `pre_present_notify_for_size` with the
   surface's size right before `present`.
+- `crates/purple-app/src/window/layer.rs`: purple's layer-surface types
+  (`LayerShell`, `ShellLayer`, `Anchor`, `ExclusiveZone`, `KeyboardMode`),
+  turned into winit's by `to_winit`. `WindowConfig::with_layer_shell` passes
+  them to `with_layer_shell` in `native.rs`; `WindowRef::set_layer_shell`
+  reaches `set_layer_shell` through `window/size.rs`.
 
 Edge cases:
 

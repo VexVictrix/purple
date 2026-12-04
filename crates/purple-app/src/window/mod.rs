@@ -82,6 +82,7 @@
 //! drawn on `RedrawRequested`.
 
 pub mod config;
+pub mod layer;
 pub(crate) mod native;
 mod present;
 pub(crate) mod size;
@@ -90,6 +91,7 @@ pub(crate) mod state;
 pub(crate) mod web;
 
 pub use config::WindowConfig;
+pub use layer::{Anchor, ExclusiveZone, KeyboardMode, LayerShell, ShellLayer};
 
 use std::cell::RefCell;
 
@@ -149,6 +151,12 @@ impl WindowRef<'_> {
 
 	pub fn set_resizable(&mut self, resizable: bool) -> &mut Self {
 		self.set(Setting::Resizable(resizable))
+	}
+
+	/// Change a layer surface's settings (see [`layer`]). They apply with the
+	/// next frame. Does nothing on a normal window.
+	pub fn set_layer_shell(&mut self, layer_shell: LayerShell) -> &mut Self {
+		self.set(Setting::LayerShell(layer_shell))
 	}
 
 	pub fn set_vsync(&mut self, vsync: bool) -> &mut Self {

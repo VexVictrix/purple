@@ -79,7 +79,10 @@ pub use events::{Event, IntoListen, Listen, MessageEvent, MessageListener, Subsc
 pub use input::{ButtonState, Input, Key, KeyEvent, LogicalKey, Modifiers, MouseButton, NamedKey, ScrollDelta};
 pub use pacing::Redraw;
 pub use shared::Shared;
-pub use window::{WindowConfig, WindowContext, WindowId, WindowRef, WindowSetup};
+pub use window::{
+	Anchor, ExclusiveZone, KeyboardMode, LayerShell, ShellLayer, WindowConfig, WindowContext, WindowId, WindowRef,
+	WindowSetup,
+};
 
 #[cfg(feature = "macros")]
 #[doc(hidden)]
@@ -99,9 +102,10 @@ pub use purple_macros::{ShaderParams, application, main, window};
 
 pub mod prelude {
 	pub use crate::{
-		AppContext, AppData, ButtonState, Event, Input, IntoListen, Key, KeyEvent, Listen, LogicalKey, MaybeSend,
-		MessageEvent, MessageListener, Modifiers, MouseButton, NamedKey, Purple, Redraw, ScrollDelta, Shared,
-		Subscription, WindowConfig, WindowContext, WindowEvents, WindowId, WindowRef, WindowSetup,
+		Anchor, AppContext, AppData, ButtonState, Event, ExclusiveZone, Input, IntoListen, Key, KeyEvent, KeyboardMode,
+		LayerShell, Listen, LogicalKey, MaybeSend, MessageEvent, MessageListener, Modifiers, MouseButton, NamedKey,
+		Purple, Redraw, ScrollDelta, Shared, ShellLayer, Subscription, WindowConfig, WindowContext, WindowEvents,
+		WindowId, WindowRef, WindowSetup,
 	};
 	pub use purple_gfx::prelude::*;
 }

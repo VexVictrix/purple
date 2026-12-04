@@ -53,6 +53,13 @@ pub(crate) fn apply_platform(window: &Window, size: &WindowSize, setting: Settin
 		Setting::Fullscreen(on) => window.set_fullscreen(on.then_some(Fullscreen::Borderless(None))),
 		Setting::Decorations(on) => window.set_decorations(on),
 		Setting::Resizable(on) => window.set_resizable(on),
+		#[cfg(free_unix)]
+		Setting::LayerShell(layer_shell) => {
+			use winit::platform::wayland::WindowExtWayland;
+			window.set_layer_shell(super::layer::to_winit(&layer_shell));
+		}
+		#[cfg(not(free_unix))]
+		Setting::LayerShell(_) => {}
 		setting @ (Setting::Vsync(_) | Setting::Redraw(_)) => return Some(setting),
 	}
 	size.record(window.inner_size());

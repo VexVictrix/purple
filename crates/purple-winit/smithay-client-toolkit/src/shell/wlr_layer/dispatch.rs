@@ -67,7 +67,9 @@ where
         if let Some(layer_surface) = LayerSurface::from_wlr_surface(surface) {
             match event {
                 zwlr_layer_surface_v1::Event::Configure { serial, width, height } => {
-                    surface.ack_configure(serial);
+                    // purple-winit: not acknowledged here. The serial is passed to
+                    // `LayerShellHandler::configure`, and the handler (winit) acks it,
+                    // together with the first buffer of the new size.
 
                     let configure = LayerSurfaceConfigure { new_size: (width, height) };
                     data.configure(conn, qh, &layer_surface, configure, serial);

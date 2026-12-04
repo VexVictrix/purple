@@ -161,6 +161,14 @@ impl LayerSurface {
         }
     }
 
+    /// purple-winit: acknowledge a configure (`LayerShellHandler::configure` no
+    /// longer does it for you).
+    pub fn ack_configure(&self, serial: u32) {
+        match self.0.kind {
+            SurfaceKind::Wlr(ref wlr) => wlr.ack_configure(serial),
+        }
+    }
+
     pub fn kind(&self) -> &SurfaceKind {
         &self.0.kind
     }

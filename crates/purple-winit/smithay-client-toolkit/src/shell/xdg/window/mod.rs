@@ -99,6 +99,18 @@ pub struct WindowConfigure {
 }
 
 impl WindowConfigure {
+    /// purple-winit: a configure with only a size (no states, no capabilities,
+    /// server-side decorations), for a layer surface handled like a window.
+    pub fn from_size(new_size: (Option<NonZeroU32>, Option<NonZeroU32>)) -> Self {
+        Self {
+            new_size,
+            suggested_bounds: None,
+            decoration_mode: DecorationMode::Server,
+            state: WindowState::empty(),
+            capabilities: WindowManagerCapabilities::empty(),
+        }
+    }
+
     /// Is [`WindowState::MAXIMIZED`] state is set.
     #[inline]
     pub fn is_maximized(&self) -> bool {

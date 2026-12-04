@@ -450,7 +450,8 @@ impl<A: 'static> WindowState<A> {
 			| Setting::MinSize(_)
 			| Setting::Fullscreen(_)
 			| Setting::Decorations(_)
-			| Setting::Resizable(_) => {}
+			| Setting::Resizable(_)
+			| Setting::LayerShell(_) => {}
 			Setting::Vsync(on) => {
 				let mode = present_mode(on);
 				if self.surface_config.present_mode != mode {

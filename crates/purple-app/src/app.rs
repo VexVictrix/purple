@@ -185,6 +185,7 @@ pub(crate) enum Setting {
 	Resizable(bool),
 	Vsync(bool),
 	Redraw(Redraw),
+	LayerShell(crate::window::LayerShell),
 }
 
 /// App-wide access during a callback: the GPU, opening and changing
