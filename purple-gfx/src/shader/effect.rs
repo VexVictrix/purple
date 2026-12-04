@@ -108,6 +108,9 @@ impl Reach {
 pub(crate) struct EffectPlace {
 	pub(crate) layer_origin: [f32; 2],
 	pub(crate) scale: f32,
+	/// Texture pixels per canvas pixel: below 1 for a layer too big to
+	/// render at full size.
+	pub(crate) resolution: f32,
 }
 
 impl Default for EffectPlace {
@@ -115,6 +118,7 @@ impl Default for EffectPlace {
 		Self {
 			layer_origin: [0.0; 2],
 			scale: 1.0,
+			resolution: 1.0,
 		}
 	}
 }
@@ -319,7 +323,7 @@ impl Effect {
 			place.layer_origin[0],
 			place.layer_origin[1],
 			place.scale,
-			0.0,
+			place.resolution,
 		]
 		.iter()
 		.flat_map(|v| v.to_le_bytes())

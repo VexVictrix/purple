@@ -111,6 +111,11 @@ pub struct Scene {
 	/// Damage since a version before this one is unknown (the log was
 	/// trimmed, or tracking was off).
 	damage_floor: u64,
+	/// What [`Scene::invalidate`] marked (scene space), by version, kept
+	/// whether or not damage is tracked: cached effect layers need it.
+	invalidations: VecDeque<(u64, Rect)>,
+	/// Invalidations before this version were dropped.
+	invalidations_floor: u64,
 	/// Identifies this scene to the canvases that render it (they keep a
 	/// `Weak` of it): no global id counter needed.
 	token: StdArc<()>,
@@ -119,6 +124,9 @@ pub struct Scene {
 /// Past this many entries the oldest half of the damage log is dropped;
 /// a canvas that last rendered before them redraws everything.
 const DAMAGE_LOG_MAX: usize = 4096;
+
+/// Past this many, the oldest half of the invalidations are dropped.
+const INVALIDATIONS_MAX: usize = 256;
 
 /// The root group is always slot 0, generation 0, and is never removed.
 const ROOT: u32 = 0;
@@ -149,6 +157,8 @@ impl Scene {
 			tracking: true,
 			damage_log: VecDeque::new(),
 			damage_floor: 0,
+			invalidations: VecDeque::new(),
+			invalidations_floor: 0,
 			token: StdArc::new(()),
 		}
 	}
@@ -367,10 +377,47 @@ impl Scene {
 
 	/// Mark `rect` (scene units) as changed, for changes the scene can't
 	/// see: new pixels in a texture an [`Image`] shows, say.
+	///
+	/// This doesn't know which nodes are there, so it doesn't spread by the
+	/// [reach](crate::shader::Reach) of effects around them. For an
+	/// [`Image`] inside a group with effects, [`touch`](Self::touch) the node.
 	pub fn invalidate(&mut self, rect: Rect) {
 		self.version += 1;
 		self.log_rect(rect, 0.0);
+		if self.invalidations.len() >= INVALIDATIONS_MAX {
+			let drop = INVALIDATIONS_MAX / 2;
+			self.invalidations_floor = self.invalidations[drop - 1].0;
+			self.invalidations.drain(..drop);
+		}
+		self.invalidations.push_back((self.version, rect));
 		self.arena.entry_mut(ROOT).subtree = self.version;
+	}
+
+	/// Record a change to `id` without changing it: it is redrawn as if it
+	/// had changed. For nodes whose look changed outside the scene, like an
+	/// [`Image`] whose texture got new pixels. Does nothing if it was removed.
+	pub fn touch<K: Kind>(&mut self, id: NodeId<K>) {
+		let _ = self.get_mut(id);
+	}
+
+	/// What [`invalidate`](Self::invalidate) marked after `version`, in
+	/// scene space; `None` if that's no longer known.
+	pub(crate) fn invalidated_since(&self, version: u64) -> Option<impl Iterator<Item = Rect> + '_> {
+		if version < self.invalidations_floor {
+			return None;
+		}
+		Some(
+			self.invalidations
+				.iter()
+				.rev()
+				.take_while(move |&&(v, _)| v > version)
+				.map(|&(_, rect)| rect),
+		)
+	}
+
+	/// The generation of the node in slot `index`.
+	pub(crate) fn generation_at(&self, index: u32) -> u32 {
+		self.arena.generation(index)
 	}
 
 	/// What changed after `version`, in the device space of a canvas with

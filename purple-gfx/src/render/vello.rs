@@ -10,17 +10,20 @@ use crate::gpu::Texture;
 use crate::scene::{Geometry, Group, Image, Node, Path, PathStyle, Region, Scene, Text};
 
 /// Record `scene` into `out` (which should be empty), with `view` mapping
-/// scene units to pixels. `resources` caches glyphs; it must belong to the
-/// render core `out` is rendered with. Groups with effects are drawn as the
-/// textures in `layers` (rendered beforehand), or not at all if missing.
+/// scene units to canvas pixels and `to_target` canvas pixels to `out`'s
+/// (a translation for a tile of a bigger image, otherwise identity).
+/// `resources` caches glyphs; it must belong to the render core `out` is
+/// rendered with. Groups with effects are drawn as the textures in `layers`
+/// (rendered beforehand), or not at all if missing.
 ///
-/// With `only`, drawing is clipped to that region (device pixels) and
+/// With `only`, drawing is clipped to that region (target pixels) and
 /// leaves entirely outside it are skipped.
 pub(crate) fn encode(
 	scene: &Scene,
 	out: &mut VelloScene,
 	resources: &mut Resources,
 	view: Affine,
+	to_target: Affine,
 	only: Option<&Region>,
 	layers: &Layers,
 ) {
@@ -38,24 +41,24 @@ pub(crate) fn encode(
 		resources,
 		only,
 		layers,
-		origin: kurbo::Vec2::ZERO,
+		to_target,
 	};
-	encoder.entry(0, view);
+	encoder.entry(0, to_target * view);
 	if only.is_some() {
 		encoder.out.pop_clip();
 	}
 }
 
 /// Record the children of effect group `index` into `out`, for its layer
-/// texture whose top-left is at `origin` on the canvas. `transform` maps the
-/// children's coordinates to canvas pixels.
+/// texture. `transform` maps the children's coordinates to canvas pixels,
+/// and `to_target` canvas pixels to the texture's.
 pub(crate) fn encode_layer(
 	scene: &Scene,
 	out: &mut VelloScene,
 	resources: &mut Resources,
 	index: u32,
 	transform: Affine,
-	origin: kurbo::Vec2,
+	to_target: Affine,
 	layers: &Layers,
 ) {
 	let mut encoder = Encoder {
@@ -64,9 +67,9 @@ pub(crate) fn encode_layer(
 		resources,
 		only: None,
 		layers,
-		origin,
+		to_target,
 	};
-	let to_layer = Affine::translate(-origin) * transform;
+	let to_layer = to_target * transform;
 	for &child in &scene.entry_at(index).children {
 		encoder.entry(child, to_layer);
 	}
@@ -78,8 +81,8 @@ struct Encoder<'a> {
 	resources: &'a mut Resources,
 	only: Option<&'a Region>,
 	layers: &'a Layers,
-	/// Where the target's top-left is on the canvas (zero for the canvas).
-	origin: kurbo::Vec2,
+	/// Canvas pixels to the target's.
+	to_target: Affine,
 }
 
 impl Encoder<'_> {
@@ -136,14 +139,29 @@ impl Encoder<'_> {
 		let Some(layer) = self.layers.get(&index) else {
 			return; // nothing of it can be seen
 		};
-		let (x, y) = (layer.rect.x0 - self.origin.x, layer.rect.y0 - self.origin.y);
+		let placed = self.to_target
+			* Affine::translate((layer.rect.x0, layer.rect.y0))
+			* Affine::scale(1.0 / layer.resolution);
+		let target_rect = placed.transform_rect_bbox(kurbo::Rect::new(
+			0.0,
+			0.0,
+			layer.texture.width() as f64,
+			layer.texture.height() as f64,
+		));
 		if let Some(region) = self.only
-			&& !region.intersects(layer.rect)
+			&& !region.intersects(target_rect)
 		{
 			return;
 		}
+		// Pixel for pixel unless it's scaled.
+		let [a, b, c, d, ..] = placed.as_coeffs();
+		let quality = if (a, b, c, d) == (1.0, 0.0, 0.0, 1.0) {
+			peniko::ImageQuality::Low
+		} else {
+			peniko::ImageQuality::Medium
+		};
 		let pushed = self.push_group_layer(group, parent * group.transform.0);
-		self.texture(&layer.texture, Affine::translate((x, y)), peniko::ImageQuality::Low, 1.0);
+		self.texture(&layer.texture, placed, quality, 1.0);
 		if pushed {
 			self.out.pop_layer();
 		}

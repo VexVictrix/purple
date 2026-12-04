@@ -11,6 +11,7 @@ struct PurpleEffect {
 	source_size: vec2f,
 	layer_origin: vec2f,
 	scale: f32,
+	resolution: f32,
 }
 
 @group(0) @binding(0) var purple_source: texture_2d<f32>;
@@ -43,14 +44,22 @@ fn source_size() -> vec2f {
 }
 
 // Where the target's top-left pixel is on the canvas, in pixels: zero for a
-// whole canvas, the layer's corner for an effect on a scene group. Add it
-// to `pixel` for canvas coordinates.
+// whole canvas, the layer's corner for an effect on a scene group.
+// `layer_origin() + pixel / resolution()` is a pixel's canvas position.
 fn layer_origin() -> vec2f {
 	return purple.layer_origin;
 }
 
-// Pixels per scene unit where the effect runs (the canvas view times the
-// group's transforms; 1 on a whole canvas), to size things in scene units.
+// Target pixels per scene unit where the effect runs (the canvas view times
+// the group's transforms, times `resolution()`; 1 on a whole canvas), to
+// size things in scene units.
 fn scale() -> f32 {
 	return purple.scale;
+}
+
+// Target pixels per canvas pixel: 1, unless a scene group's layer was too
+// big for a texture and renders at reduced resolution. Multiply distances
+// in canvas pixels by it.
+fn resolution() -> f32 {
+	return purple.resolution;
 }

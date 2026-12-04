@@ -238,3 +238,105 @@ fn partial_redraw_with_effects_matches_full() {
 		}
 	}
 }
+
+#[test]
+fn unchanged_layers_are_kept_between_renders() {
+	let gpu = gpu();
+	let invert = Effect::new(&gpu, INVERT).unwrap();
+	let mut pixels = PixelBuffer::new(8, 8);
+	pixels.fill(Color::RED);
+	let texture = Texture::from_pixels(&gpu, &pixels).unwrap();
+	let mut scene = Scene::new();
+	let g = scene.add(scene.root(), Group::new().with_effect(&invert, &()));
+	let image = scene.add(g, Image::new(&texture));
+	let mut canvas = gpu.create_canvas(16, 16).unwrap();
+	canvas.render(&scene).unwrap();
+	assert_eq!(read(&mut canvas).pixel(4, 4), Some([0, 255, 255, 255]));
+
+	// New pixels the scene can't see: a full render still shows the kept layer.
+	pixels.fill(Color::BLUE);
+	texture.upload(&pixels).unwrap();
+	canvas.render_full(&scene).unwrap();
+	assert_eq!(read(&mut canvas).pixel(4, 4), Some([0, 255, 255, 255]), "kept");
+
+	// Touching the node re-renders it.
+	scene.touch(image);
+	canvas.render(&scene).unwrap();
+	assert_eq!(read(&mut canvas).pixel(4, 4), Some([255, 255, 0, 255]), "touched");
+
+	// So does invalidating where it is, and the whole layer is redrawn.
+	pixels.fill(Color::GREEN);
+	texture.upload(&pixels).unwrap();
+	scene.invalidate(rect(0.0, 0.0, 1.0, 1.0));
+	let region = canvas.render(&scene).unwrap();
+	assert_eq!(read(&mut canvas).pixel(4, 4), Some([255, 0, 255, 255]), "invalidated");
+	assert_eq!(region.rects(), [Rect::new(0.0, 0.0, 8.0, 8.0)]);
+}
+
+#[test]
+fn a_moved_or_changed_layer_is_rendered_again() {
+	let gpu = gpu();
+	let invert = Effect::new(&gpu, INVERT).unwrap();
+	let mut scene = Scene::new();
+	let g = scene.add(scene.root(), Group::new().with_effect(&invert, &()));
+	let r = scene.add(g, Path::fill(&rect(0.0, 0.0, 8.0, 8.0), Color::RED));
+	let mut canvas = gpu.create_canvas(32, 16).unwrap();
+	canvas.set_background(Color::BLACK);
+	canvas.render(&scene).unwrap();
+	scene[g].transform = Affine::IDENTITY.translate(16, 0);
+	canvas.render(&scene).unwrap();
+	let px = read(&mut canvas);
+	assert_eq!(px.pixel(4, 4), Some([0, 0, 0, 255]));
+	assert_eq!(px.pixel(20, 4), Some([0, 255, 255, 255]));
+	scene[r].paint = Color::BLUE.into();
+	canvas.render(&scene).unwrap();
+	assert_eq!(read(&mut canvas).pixel(20, 4), Some([255, 255, 0, 255]));
+	// A view change too.
+	canvas.set_view(Affine::IDENTITY.translate(-16, 0));
+	canvas.render(&scene).unwrap();
+	assert_eq!(read(&mut canvas).pixel(4, 4), Some([255, 255, 0, 255]));
+}
+
+/// Canvas positions as colors: shows where a layer thinks its pixels are.
+const WHERE: &str = "
+fn effect(uv: vec2f, pixel: vec2f) -> vec4f {
+	let at = layer_origin() + pixel / resolution();
+	let c = source_sample(uv);
+	return vec4f(fract(at / 64.0), 0.0, 1.0) * select(0.5, 1.0, c.a > 0.0);
+}";
+
+#[test]
+fn a_tiled_export_matches_one_render() {
+	let gpu = gpu();
+	let spread = Effect::new(&gpu, SPREAD).unwrap().with_reach(Reach::Local(4));
+	let place = Effect::new(&gpu, WHERE).unwrap().with_reach(Reach::Global);
+	let mut scene = Scene::new();
+	let g = scene.add(scene.root(), Group::new().with_effect(&spread, &()));
+	for i in 0..6 {
+		let x = i as f64 * 33.0;
+		scene.add(g, Path::fill(&circle(x + 10.0, 40.0 + x / 3.0, 12.0), Color::rgb(200, 40 * i as u8, 90)));
+	}
+	let global = scene.add(scene.root(), Group::new().with_effect(&place, &()));
+	scene.add(global, Path::fill(&rect(60.0, 100.0, 70.0, 30.0), Color::WHITE));
+	scene.add(scene.root(), Path::stroke(&rect(5.5, 5.5, 189.0, 139.0), Color::WHITE, Stroke::new(1.0)));
+
+	let mut whole = gpu.create_canvas(200, 150).unwrap();
+	whole.set_background(Color::BLACK);
+	whole.render(&scene).unwrap();
+	let expected = read(&mut whole);
+
+	let mut tiles = gpu.create_canvas(64, 48).unwrap();
+	tiles.set_background(Color::BLACK);
+	let got = pollster::block_on(tiles.export(&scene, 200, 150)).unwrap();
+	assert_eq!((got.width(), got.height()), (200, 150));
+	for y in 0..150 {
+		for x in 0..200 {
+			let (a, b) = (got.pixel(x, y).unwrap(), expected.pixel(x, y).unwrap());
+			let close = a.iter().zip(b).all(|(a, b)| (*a as i32 - b as i32).abs() <= 1);
+			assert!(close, "at {x},{y}: {a:?} vs {b:?}");
+		}
+	}
+	// The canvas works as before afterwards.
+	tiles.render(&scene).unwrap();
+	assert_eq!(read(&mut tiles).pixel(6, 20), expected.pixel(6, 20));
+}

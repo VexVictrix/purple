@@ -6,9 +6,10 @@ use vello_gpu::{ClearSettings, RectU16, RenderOptions, RenderTarget, Scene as Ve
 use crate::Result;
 use crate::color::Color;
 use crate::gpu::Texture;
-use crate::gpu::{CoreState, Gpu, SharedCore, TexturePool};
+use crate::gpu::{CoreState, Gpu, SharedCore};
 use crate::math::{Affine, Dimensions};
 use crate::scene::{Region, Scene};
+use crate::render::{LayerArea, LayerState};
 use crate::shader::{CustomPass, Effect, EffectParams, EffectPlace};
 
 /// Canvas textures are allocated in steps of this many pixels, so resizing
@@ -58,10 +59,10 @@ pub struct Canvas {
 	last: Option<LastRender>,
 	/// Copy of the canvas used by in-place effects; made on first use.
 	scratch: Option<Texture>,
-	/// Textures for groups with effects.
-	pool: TexturePool,
-	/// Encoding for those groups' layers; made on first use.
-	layer_encoding: Option<VelloScene>,
+	/// Groups with effects: their textures, kept between renders.
+	pub(crate) layers: LayerState,
+	/// While [exporting](Canvas::export): the tile being rendered.
+	tile: Option<Tile>,
 	/// The renderer this canvas draws with (see [`RenderCore`](crate::gpu::RenderCore)).
 	core: SharedCore,
 }
@@ -78,8 +79,8 @@ impl Canvas {
 			draws: 0,
 			last: None,
 			scratch: None,
-			pool: TexturePool::default(),
-			layer_encoding: None,
+			layers: LayerState::default(),
+			tile: None,
 			core,
 		})
 	}
@@ -217,11 +218,60 @@ impl Canvas {
 		self.submit_then(scene, false, then)
 	}
 
+	/// Render `scene` at `width` × `height` pixels, through this canvas's
+	/// view and over its background (transparent if it has none), and read
+	/// it back. An image bigger than the canvas is rendered tile by tile
+	/// through it, so it can be bigger than the largest texture; effects on
+	/// groups come out the same as in one piece.
+	///
+	/// The canvas is left showing the last tile.
+	pub async fn export(&mut self, scene: &Scene, width: u32, height: u32) -> Result<super::PixelBuffer> {
+		let tile = self.size();
+		let image = kurbo::Rect::new(0.0, 0.0, width as f64, height as f64);
+		let background = self.background;
+		self.background.get_or_insert(Color::TRANSPARENT);
+		let mut data = vec![0u8; width as usize * height as usize * 4];
+		let mut result = Ok(());
+		'tiles: for y in (0..height).step_by(tile.height as usize) {
+			for x in (0..width).step_by(tile.width as usize) {
+				self.tile = Some(Tile {
+					origin: kurbo::Vec2::new(x as f64, y as f64),
+					image,
+				});
+				let rendered = self.submit_then(Some(scene), true, |_| {});
+				self.tile = None;
+				if let Err(e) = rendered {
+					result = Err(e);
+					break 'tiles;
+				}
+				let pixels = match self.read_pixels().await {
+					Ok(pixels) => pixels,
+					Err(e) => {
+						result = Err(e);
+						break 'tiles;
+					}
+				};
+				let w = tile.width.min(width - x) as usize;
+				for row in 0..tile.height.min(height - y) {
+					let start = ((y + row) as usize * width as usize + x as usize) * 4;
+					data[start..start + w * 4].copy_from_slice(&pixels.row(row)[..w * 4]);
+				}
+			}
+		}
+		self.background = background;
+		// The pixels are a tile's, not a render of the canvas.
+		self.last = None;
+		self.draws += 1;
+		result?;
+		super::PixelBuffer::from_vec(width, height, data)
+	}
+
 	/// What a render of `scene` must redraw, clipped to the canvas.
 	fn damage(&self, scene: &Scene, full: bool) -> Region {
 		let size = self.size();
 		let since = self.last.as_ref().filter(|last| {
 			!full
+				&& self.tile.is_none()
 				&& self.background.is_some()
 				&& last.draws == self.draws
 				&& last.view == self.view
@@ -229,6 +279,10 @@ impl Canvas {
 		});
 		match since.and_then(|last| scene.damage_since(last.version, self.view)) {
 			Some(mut region) => {
+				// Cached effect layers under invalidated rects change as a whole.
+				for rect in self.layers.pending_damage(scene, self.view.0) {
+					region.add(rect);
+				}
 				region.clip(size);
 				region
 			}
@@ -285,25 +339,37 @@ impl Canvas {
 			let mut core = lock(&self.core);
 			let core = &mut *core;
 			let only = partial.then_some(&damage);
-			// Effect layers need only cover what's redrawn.
+			// Canvas pixels (the whole image's, for a tile) and the target's.
 			let size = self.texture.size();
-			let canvas = kurbo::Rect::new(0.0, 0.0, size.width as f64, size.height as f64);
-			let clip = only.and_then(Region::bounds).unwrap_or(canvas);
+			let target = kurbo::Rect::new(0.0, 0.0, size.width as f64, size.height as f64);
+			let (origin, visible) = match &self.tile {
+				Some(tile) => (tile.origin, tile.image),
+				None => (kurbo::Vec2::ZERO, target),
+			};
+			let clip = only.and_then(Region::bounds).unwrap_or(target) + origin;
+			self.layers.prepare(scene, self.view.0);
 			let layers = crate::render::render_layers(
 				scene,
 				self.view.0,
-				crate::render::LayerArea { clip, canvas },
+				LayerArea { clip, visible },
 				&gpu,
 				core,
-				&mut self.pool,
-				&mut self.layer_encoding,
+				&mut self.layers,
 			);
 			// If a layer fails, the rest still renders (without that group).
 			let (layers, layer_error) = match layers {
 				Ok(layers) => (layers, None),
 				Err(e) => (Default::default(), Some(e)),
 			};
-			crate::render::encode(scene, &mut self.encoding, &mut core.resources, self.view.0, only, &layers);
+			crate::render::encode(
+				scene,
+				&mut self.encoding,
+				&mut core.resources,
+				self.view.0,
+				kurbo::Affine::translate(-origin),
+				only,
+				&layers,
+			);
 			let bindings = gpu.read_bindings();
 			let result = core.renderer.render(
 				&self.encoding,
@@ -326,7 +392,7 @@ impl Canvas {
 			}
 		};
 		self.encoding.reset();
-		self.pool.finish();
+		self.layers.finish();
 		self.draws += 1;
 		self.last = Some(LastRender {
 			scene: Arc::downgrade(scene.token()),
@@ -420,6 +486,14 @@ fn lock(core: &SharedCore) -> MutexGuard<'_, CoreState> {
 	// A panic while rendering leaves nothing half-written that later
 	// renders depend on, so poisoning is ignored.
 	core.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// See [`Canvas::tile`].
+struct Tile {
+	/// The tile's top-left in the image.
+	origin: kurbo::Vec2,
+	/// The whole image, in its pixels.
+	image: kurbo::Rect,
 }
 
 /// See [`Canvas::last`].

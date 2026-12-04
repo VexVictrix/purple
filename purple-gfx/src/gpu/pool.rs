@@ -52,6 +52,18 @@ impl TexturePool {
 		Ok(texture)
 	}
 
+	/// Keep `texture` (taken this render) out of the pool, until it's
+	/// [given back](Self::give_back).
+	pub(crate) fn keep(&mut self, texture: &Texture) {
+		self.taken.retain(|t| t.id() != texture.id());
+	}
+
+	/// Return a texture [kept](Self::keep) earlier. It's reused from the
+	/// next render on, once this one is submitted.
+	pub(crate) fn give_back(&mut self, texture: Texture) {
+		self.taken.push(texture);
+	}
+
 	/// Return everything taken, and drop textures idle for a while. Call
 	/// it outside of rendering (dropping a texture takes the bindings lock).
 	pub(crate) fn finish(&mut self) {

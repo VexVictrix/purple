@@ -1,6 +1,6 @@
 # purple rewrite: notes and plan
 
-Status as of 2026-12-03: planning done and approved. Steps 1–5 are done; next is step 6 (tiling, the `Global` fallback, layer caching) (see "Current state of the tree" at the end).
+Status as of 2026-12-03: planning done and approved. Steps 1–6 are done; next is step 7 (typed window state, macros, examples and docs) (see "Current state of the tree" at the end).
 
 ## Why the rewrite
 
@@ -166,7 +166,7 @@ w.on.frame += |s, ctx| {
 3. ✅ Immediate layers on the same arena: builder that replaces a group's children, call-site + key identity, `cached` fn-pointer memos with per-rebuild eviction, text/path caches.
 4. ✅ Damage: one dirty → region pass for both kinds, keyed/cached hash diffing against the previous build, partial redraw.
 5. ✅ Layer effects, texture pool, `Reach`.
-6. Tiling, the `Global` fallback, layer caching.
+6. ✅ Tiling, the `Global` fallback, layer caching.
 7. Typed window state, macros, examples and docs (one game example using immediate layers, one UI example using retained + damage + `OnDemand`).
 
 ### Verification
@@ -183,7 +183,16 @@ w.on.frame += |s, ctx| {
 
 ## Current state of the tree
 
-Step 5 is done (not committed yet). Tests, clippy (native, `--no-default-features`, wasm), docs, `smoke` (all PASS), the resize check (600 frames, 0 mismatched), `application`, `windows` and `effects` pass. What it did:
+Step 6 is done (not committed yet). Tests, clippy (native, `--no-default-features`, wasm), docs, `smoke` (all PASS), the resize check (600 frames, 0 mismatched), `application`, `windows` and `effects` (also with the group effect on) pass. What it did, and where it differs from the sketch above:
+- **Layer caching** (`render/layers.rs`, `LayerState` per canvas: pool, cache, scratch encoding). A layer is kept with its group's slot generation, subtree version, content → canvas transform, area and resolution; the next render reuses it if all match, so an unchanged blurred panel costs one image draw. Kept layers cover their content + margin ∩ (what can be seen + margin), not just the damage, so partial renders can reuse them. A layer re-rendered in two renders in a row is "changing": it then covers only what the render needs and isn't kept, until a render needs all of it again (a blinking cursor in a blurred panel re-renders just around the cursor). Layers unused for 60 renders are dropped; textures go back to the pool. Another scene drops everything
+- In immediate layers an effect group is a new node every build, so it's kept only across renders without a rebuild, or inside a `cached` block (which moves the same node into the new build)
+- Texture pixels the scene can't see: `Scene::invalidate(rect)` now also drops kept layers it overlaps and adds their whole rect to the damage (a separate invalidation list, kept even with damage tracking off, at most 256, with a floor). New `Scene::touch(id)` marks a node changed without changing it, the precise way (margins and caches follow the version stamps)
+- **Reduced resolution:** a layer bigger than the max texture side renders at `max / side` and is scaled back up (bilinear); one warning per canvas (`crosslog::warn!`). New effect built-in `resolution()` (texture pixels per canvas pixel, in the old pad slot); `scale()` includes it; a pixel's canvas position is `layer_origin() + pixel / resolution()`. A layer that doesn't fit first falls back to just what the render needs at full resolution, then to reduced resolution
+- **Tiling is `Canvas::export(&scene, width, height) -> PixelBuffer`** (async), not a tiled canvas: a canvas's texture is what windows and `Image` nodes show, so it stays one texture. Export renders the image tile by tile through the canvas, with the tile's offset applied after the view (`render::encode` takes a `to_target` transform; the encoder's `origin` became `to_target`, which also carries layer resolution). Effect layers are computed in image pixels, with the whole image as what can be seen, so a local layer is cut to the tile + its margin (the overlap) and a global layer covers the whole image once and is reused from the cache for every tile. Uses the canvas's view and background (transparent if none); the canvas shows the last tile afterwards
+- Tests: kept layers survive unseen texture changes until `touch`/`invalidate` (whose damage is the layer); moved, changed and re-viewed layers re-render; a tiled export (64×48 tiles, local and global effects, strokes) matches one 200×150 render; in-crate: changing layers stop being kept and come back, idle layers are dropped, a too-big global layer renders at half resolution and warns
+- Not done: no memory budget beyond idle eviction (a kept outer layer and its kept inner layers both hold textures); layers aren't kept beyond what can be seen (scrolling re-renders the newly visible part); a stale kept layer is re-rendered whole, never patched
+
+Step 5 is done (committed as `965caae`). Tests, clippy (native, `--no-default-features`, wasm), docs, `smoke` (all PASS), the resize check (600 frames, 0 mismatched), `application`, `windows` and `effects` pass. What it did:
 - `Group::with_effect(&effect, &params)` / `group.effects: Vec<LayerEffect>` (`LayerEffect::new`, `set_params`). Effects on a group run in order; the group hash includes effect ids and params, so immediate layers see param changes as damage
 - `Effect::with_reach(Reach::Local(px) | Reach::Global)`, default `Local(0)`. A group's margin is the sum of its effects' reaches (infinite if any is global)
 - `render/layers.rs`: before the main encoding, `render_layers` walks the tree and renders each visible effect group, innermost first, into a pool texture. Its area is the content's device bounds (inner effect groups' margins included) + margin, intersected with (redrawn area + margin), rounded out and clamped to the max texture size and vello's u16. A `Global` group covers everything visible (the canvas, or its parent layer's area). Content is drawn with vello (cleared transparent), effects ping-pong between two pool textures, and each render is submitted before the next (vello needs that). The main encoding then draws the result as an image at the area's corner, inside a vello layer for the group's clip, opacity and blend

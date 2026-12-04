@@ -7,5 +7,5 @@
 mod layers;
 mod vello;
 
-pub(crate) use layers::{Area as LayerArea, render_layers};
+pub(crate) use layers::{Area as LayerArea, LayerState, render_layers};
 pub(crate) use vello::encode;
