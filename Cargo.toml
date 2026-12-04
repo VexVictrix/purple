@@ -1,17 +1,22 @@
 [workspace]
 resolver = "3"
-members = ["purple-gfx", "purple-app", "purple-macros", "purple-app/examples/web"]
-# Patched copies of winit and smithay-client-toolkit (see purple-winit/PATCHES.md).
-exclude = ["purple-winit"]
+members = [
+    "crates/purple-gfx",
+    "crates/purple-app",
+    "crates/purple-macros",
+    "crates/purple-app/examples/web",
+]
+# Patched copies of winit and smithay-client-toolkit.
+exclude = ["crates/purple-winit"]
 
 [workspace.package]
 version = "0.1.2"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 
-# Synchronized resizing on Wayland: see purple-winit/PATCHES.md. Patches only
-# apply inside this workspace; crates depending on purple from crates.io get
-# the unpatched versions.
+# Synchronized resizing on Wayland: see crates/purple-winit/PATCHES.md.
+# Patches only apply inside this workspace; crates depending on purple from
+# crates.io get the unpatched versions.
 [patch.crates-io]
-winit = { path = "purple-winit/winit" }
-smithay-client-toolkit = { path = "purple-winit/smithay-client-toolkit" }
+winit = { path = "crates/purple-winit/winit" }
+smithay-client-toolkit = { path = "crates/purple-winit/smithay-client-toolkit" }

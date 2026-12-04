@@ -32,7 +32,8 @@ browser.
   Other CPU renderers (tiny-skia, vello_cpu, …) plug in through the `AsPixels`
   trait.
 - **Windows.** Any number of windows with no "main" one, each on its own thread
-  (natively). Each window's listeners share a plain struct, its **state**.
+  (natively). Every window has its own state, and the app can own a value
+  shared by all windows.
 - **Web.** Uses WebGPU when available and falls back to WebGL2.
 - **Headless.** `purple-gfx` is everything but windows, without winit:
   render to a texture or an image, of any size (`Canvas::export` renders in tiles).
@@ -44,7 +45,7 @@ browser.
 |---|---|
 | `purple-app` | Windows (winit), plus everything from `purple-gfx`. Apps depend on this one. |
 | `purple-gfx` | Scenes, canvases, text, effects, textures. No windowing. |
-| `purple-macros` | `#[purple_app::main]`, `#[purple_app::application]`, `#[derive(ShaderParams)]` (re-exported). |
+| `purple-macros` | `#[purple_app::main]`, `#[purple_app::application]`, `#[purple_app::window]`, `#[derive(ShaderParams)]` (re-exported). |
 
 ## Installation
 
@@ -63,33 +64,37 @@ under whatever name it has.)
 ```rust
 use purple::prelude::*;
 
-fn window_conf() -> WindowConfig {
-    WindowConfig::new().with_title("Hello purple").with_size(800, 600)
-}
-
-/// What the window's listeners share.
-struct Hello {
-    clicks: u32,
-    label: NodeId<Text>,
-    style: TextStyle,
-}
-
-// The whole app: one window. Its initializer adds listeners and returns
-// the window's state; every listener gets it first, as `s`.
-#[purple::application(window_conf)]
-fn hello(w: &mut WindowSetup<Hello>) -> Hello {
+#[purple::window]
+fn hello(w: &mut WindowSetup) {
+    #[state]
+    let mut clicks = 0u32;
+    #[state]
     let style = TextStyle::new(32.0, Color::WHITE);
+    #[state]
     let label = w.scene.add(
         w.scene.root(),
         Text::new(w.gpu().fonts(), "0 clicks", &style).with_transform(Affine::IDENTITY.translate(24, 24)),
     );
     w.canvas.set_background(Color::rgb(24, 16, 36));
-    w.on.mouse_down += |s, ctx, _button| {
-        s.clicks += 1;
-        let text = format!("{} clicks", s.clicks);
-        ctx.scene[s.label].layout = TextLayout::new(ctx.gpu().fonts(), &text, &s.style);
+
+    w.on.mouse_down += |ctx, _button| {
+        clicks += 1;
+        let text = format!("{clicks} clicks");
+        ctx.scene[label].layout = TextLayout::new(ctx.gpu().fonts(), &text, &style);
     };
-    Hello { clicks: 0, label, style }
+    w.on.key_down += |ctx, key| {
+        if key.key == Key::Escape {
+            clicks = 0;
+            ctx.scene[label].layout = TextLayout::new(ctx.gpu().fonts(), "0 clicks", &style);
+        }
+    };
+}
+
+#[purple::main]
+fn main(app: &AppContext) -> purple::Result<()> {
+    let config = WindowConfig::new().with_title("Hello purple").with_size(800, 600);
+    app.create_window_inferred(config, hello)?;
+    Ok(())
 }
 ```
 
@@ -98,25 +103,70 @@ its canvas, redrawing only what changed, and shows it.
 
 ### Windows
 
-- **Initializers** set a window up: `app.create_window(config, init)` opens it
-  right away, runs `init`, and returns its `WindowId` (or the error). `init`
-  returns the window's state, an `S`. Name `S` in the signature, as a function
-  (`fn game(w: &mut WindowSetup<Game>) -> Game`) or a closure
-  (`|w: &mut WindowSetup<Game>| …`). A window without state needs no annotation:
-  `|w| { … }` is a `WindowSetup` with state `()`.
-- **Events:** `w.on.<event> += |s, ctx, …| …` adds a listener for good;
-  `w.on.<event>.add(…)` returns a `Subscription` that removes it when dropped, and
-  a listener can remove itself by returning `Listen::Stop`. Listeners get the
-  state (`s: &mut S`) and the context (`ctx`) separately, so both can be borrowed
-  at once. Input can also be polled any time through `ctx.input`.
+- **Inferred window state.** Open a `#[purple::window]` initializer with
+  `app.create_window_inferred(config, init)`. Each invocation evaluates its
+  top-level `#[state] let` initializers in source order. Those bindings become
+  fields shared by the window's listeners. Unmarked locals follow Rust's regular
+  closure capture rules.
+- **Handwritten window state.** `app.create_window(config, init)` takes an
+  initializer such as `fn game(w: &mut WindowSetup<Game>) -> Game`. It returns
+  the state, and each listener gets `&mut Game` before its context. Use
+  `#[purple::application(config_fn)]` to make one such initializer the whole app.
+  An initializer without state can return `()`.
+- **Events.** `w.on.<event> += listener` registers a listener, and
+  `w.on.<event>.add(listener)` returns a `Subscription` that removes it when
+  dropped. A listener can remove itself by returning `Listen::Stop`.
+  Input can also be polled through `ctx.input`.
 - **The context:** `ctx.scene`, `ctx.canvas`, `ctx.input` and `ctx.on` are fields;
   `ctx.window().set_title("Paused").set_size(640, 480)` changes the window, and
   `ctx.app()` reaches the app (`app.window(id)` for any window, `app.exit()`).
 - **Pacing:** `Redraw::Continuous` (games), `Redraw::OnDemand` (draw only after
   input or `ctx.request_redraw()`, for UIs) or `Redraw::TargetFps(n)`.
-- **Between windows:** `Shared<T>` for data several windows read and write
-  (`score.with(|s| *s += 1)`), and typed messages for notifications:
-  `app.window(id).send(Pulse)`, received with `*w.on.message::<Pulse>() += |s, ctx, pulse| …`.
+- **Messages.** `app.window(id).send(Pulse)` sends a typed notification.
+  An inferred initializer receives it with `*w.on.message::<Pulse>() += |ctx, pulse| …`.
+
+### App state
+
+`Purple::run_with_state(value, init)` owns one value for the app.
+The initializer reads it through `app.state()`, and window callbacks read it
+through `ctx.app().state()`. The default app state is `()`. On native threaded
+builds the value must be `Send + Sync + 'static`; inline and web builds can use
+thread-local values such as `Rc<Cell<T>>`.
+
+```rust
+use std::sync::atomic::{AtomicU64, Ordering};
+use purple::prelude::*;
+
+#[derive(Default)]
+struct Totals {
+    clicks: AtomicU64,
+}
+
+#[purple::window]
+fn counter(w: &mut WindowSetup<(), Totals>) {
+    #[state]
+    let mut local = 0u64;
+
+    w.on.mouse_down += |ctx, _| {
+        local += 1;
+        let total = ctx.app().state().clicks.fetch_add(1, Ordering::Relaxed) + 1;
+        ctx.set_title(&format!("{local} here, {total} across both windows"));
+    };
+}
+
+fn main() -> purple::Result<()> {
+    Purple::run_with_state(Totals::default(), |app| {
+        for title in ["First counter", "Second counter"] {
+            app.create_window_inferred(WindowConfig::new().with_title(title), counter)
+                .expect("open counter window");
+        }
+    })
+}
+```
+
+Use an atomic for a counter or `Shared<T>` for synchronized mutable data.
+Handwritten initializers for this app use `WindowSetup<MyWindowState, Totals>`
+and their listeners receive `WindowContext<MyWindowState, Totals>`.
 
 ### Drawing
 
@@ -166,12 +216,12 @@ let poster = pollster::block_on(canvas.export(&scene, 20_000, 12_000))?;
 | `application` | The shortest app: `#[purple_app::application]` and window state | `cargo run -p purple-app --example application` |
 | `game` | A game drawn with an immediate layer: `cached`/`keyed` memos, a pause effect, a retained HUD | `cargo run -p purple-app --example game` |
 | `ui` | A UI of retained nodes under `Redraw::OnDemand`: hover and clicks redraw only what changed | `cargo run -p purple-app --example ui` |
-| `windows` | Several windows sharing data and sending messages | `cargo run -p purple-app --example windows` |
+| `windows` | Inferred and handwritten window state, shared app state, and messages | `cargo run -p purple-app --example windows` |
 | `effects` | A WESL ripple on the canvas and a WGSL greyscale on a group | `cargo run -p purple-app --example effects --features wesl` |
 | `resize` | Resize test bed | `cargo run -p purple-app --example resize -- --auto` |
 | `smoke` | Automated window checks: PASS/FAIL per behaviour, exit code 1 on failure | `cargo run -p purple-app --example smoke` |
 | `headless` | Drawing without a window and saving a PNG | `cargo run -p purple-gfx --example headless --features image -- out.png` |
-| `purple-app/examples/web` | Purple in the browser, WebGPU or WebGL2 | see [Running on the web](#running-on-the-web) |
+| `crates/purple-app/examples/web` | Purple in the browser, WebGPU or WebGL2 | see [Running on the web](#running-on-the-web) |
 
 ## Cargo features
 
@@ -179,8 +229,8 @@ let poster = pollster::block_on(canvas.export(&scene, 20_000, 12_000))?;
 
 | Feature | Default | Description |
 |---|---|---|
-| `threads` | yes | Each window runs on its own thread (native only). Window initializers must then be `Send`; their state needn't be. |
-| `macros` | yes | `#[purple_app::main]`, `#[purple_app::application]`, `#[derive(ShaderParams)]`. |
+| `threads` | yes | Each window runs on its own thread (native only). App state must then be `Send + Sync`, and window initializers must be `Send`. Window state lives on the owning thread. |
+| `macros` | yes | `#[purple_app::main]`, `#[purple_app::application]`, `#[purple_app::window]`, `#[derive(ShaderParams)]`. |
 | `default-font` | yes | Bundle the Inter font (about 300 KB) as the default font. |
 | `wesl` | no | Purple's effect API as a WESL package, plus `shader::wesl_compiler`. |
 | `image` | no | Decode PNG, JPEG and other formats into a `PixelBuffer`. |
@@ -202,8 +252,8 @@ Build the web example with [wasm-pack](https://rustwasm.github.io/wasm-pack/)
 and serve its folder:
 
 ```bash
-wasm-pack build purple-app/examples/web --target web
-python3 -m http.server 8000 --directory purple-app/examples/web
+wasm-pack build crates/purple-app/examples/web --target web
+python3 -m http.server 8000 --directory crates/purple-app/examples/web
 ```
 
 Then open <http://localhost:8000>, or <http://localhost:8000/?webgl> to force
@@ -239,6 +289,6 @@ Unless you explicitly state otherwise, any contribution intentionally submitted
 for inclusion in the work by you, as defined in the Apache-2.0 license, shall be
 dual licensed as above, without any additional terms or conditions.
 
-The bundled Inter font (`purple-gfx/assets/fonts/Inter-Regular.ttf`, used by the
+The bundled Inter font (`crates/purple-gfx/assets/fonts/Inter-Regular.ttf`, used by the
 `default-font` feature) is licensed separately under the SIL Open Font License
-1.1; see [purple-gfx/assets/fonts/Inter-LICENSE.txt](purple-gfx/assets/fonts/Inter-LICENSE.txt).
+1.1; see [the Inter font license](crates/purple-gfx/assets/fonts/Inter-LICENSE.txt).
