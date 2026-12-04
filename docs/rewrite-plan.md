@@ -1,0 +1,208 @@
+# purple rewrite: notes and plan
+
+Status as of 2026-12-03: planning done and approved. Step 1 is done; next is step 2 (see "Current state of the tree" at the end).
+
+## Why the rewrite
+
+Today purple is immediate-mode: `Canvas` wraps a vello_gpu `Scene` sized in u16 pixels, and every draw call records straight into it. Effects run on a whole canvas (`apply_effect` / `draw_effect`). The window code is 17 flat files in `src/window/`.
+
+Goals:
+- keep the spirit of the closure API
+- make a scene graph the main way to draw
+- support a **damage system** for a separate UI library, and immediate mode for games
+- split into **purple-gfx** (graphics, no windowing) and **purple-app** (windows, re-exports purple-gfx)
+- give the window code submodules
+- redo the file layout from scratch
+
+## Decisions
+
+| Topic | Decision |
+|---|---|
+| Scene model | **Hybrid on one arena**: retained subtrees (handles, dirty bits, exact damage) and immediate layers (rebuilt when drawn, kept as-is otherwise, with `cached`/`keyed` memos). An immediate layer is a group whose children are replaced in bulk; both share one arena, one dirty/damage path and one renderer |
+| Window state | **Typed state** replaces `Vars` (`ctx[var]`): `WindowSetup<S>`, listeners get `&mut S` |
+| Canvas | Renders **Scenes only**; no `fill`/`stroke`/`text` on Canvas |
+| Crates | `purple-gfx/`, `purple-app/` and `purple-macros/` at the repo root, under a virtual workspace `Cargo.toml`. purple-app re-exports all of purple-gfx, so apps depend on purple-app alone; headless users depend on purple-gfx and never build winit. There is no `purple` facade crate: `purple = { package = "purple-app" }` gives the old name, and the macros find the crate under whatever name it has (`proc-macro-crate`) |
+| Traits vs closures | Keep closures for events. Scene nodes are an `enum` plus `Custom(Box<dyn Draw>)` |
+
+## Notes from the discussion
+
+### Traits and performance
+- A boxed listener (`Box<dyn FnMut>`) costs one indirect call per event, nanoseconds next to a vello render. A `trait App` wouldn't make purple measurably faster.
+- The real overhead was `Vars`: every access does a type-erased lookup plus a downcast, and `#[purple::window]` is ~860 lines of macro rewriting `let mut` locals. Typed state removes both.
+- Rust needs `S` known before listener bodies are type-checked, so it comes from a function signature (`fn my_window(w: &mut WindowSetup<State>) -> State`) or an annotation on `w`.
+
+### Immediate vs retained performance
+- GPU work is identical: vello_gpu re-records the whole scene every render in both models. The difference is CPU only.
+- Everything changes every frame (games): immediate wins slightly, because retained adds handle lookups and dirty propagation.
+- Typical mix of static and animated content: a tie, as long as both cache text shaping, path flattening and layer textures.
+- Huge, mostly static content (100k nodes): retained wins, because dirty bits need no hashing.
+- Immediate mode's selling point is that you can't forget a node. Its matching risk is a forgotten memo dependency. `cached(deps, fn)` takes a **non-capturing `fn` pointer**, so everything it draws must come through `deps` and the cache can't go stale.
+- Damage for UI apps needs exact change tracking, which retained gives for free. Hence the hybrid.
+
+### Why keep retained if immediate layers persist
+- An immediate layer that isn't drawn keeps last frame's output, so "nothing changed" is free in both models. Retained earns its keep when *one thing in a lot of content* changes.
+- **Cost proportional to the change:** retained mutates one node and reports old ∪ new bounds. Immediate must re-emit the whole layer, then hash keyed/cached groups (or damage the whole layer if unkeyed).
+- **Stable identity:** `NodeId` survives across frames, so hit results, focus, hover, animations and a future accessibility tree can point at a node. Call site + key breaks quietly with unkeyed loops or skipped branches.
+- **Fits the UI library:** it already has a widget tree that maps 1:1 to nodes. Without retained it would need its own reconciler.
+- **Unification:** many small persistent immediate layers already behave like retained nodes with wholesale content swaps. So both are built on the same arena and dirty bits: `draw(layer)` = "replace this group's children and mark it `STRUCTURE` dirty". Hashing exists only for `keyed`/`cached` groups.
+
+## Plan
+
+### 1. File structure
+
+```
+Cargo.toml                    virtual workspace (members below + purple-app/examples/web)
+purple-gfx/
+    Cargo.toml  build.rs (WESL effect API)  examples/headless.rs  tests/  assets/
+    src/
+      lib.rs  prelude.rs  error.rs
+      math/          point, vec2, size (was dimensions), bbox, affine, angle
+      color/         color.rs, paint.rs (Paint, Gradient), image_options.rs
+      gpu/           device.rs (Gpu, GpuOptions; was context.rs), texture.rs (moved from canvas),
+                     pool.rs, readback.rs, bindings.rs
+      scene/         mod.rs (Scene), node.rs, arena.rs, handle.rs (NodeId<K>), retained.rs,
+                     immediate.rs (Builder, cached, keyed), cache.rs, damage.rs (Region), hit.rs,
+                     shape.rs (was shapes/)
+      render/        compile.rs (tree → passes), pass.rs, vello.rs, tiles.rs, layer_cache.rs
+      canvas/        canvas.rs (sized persistent target), pixels.rs
+      shader/        effect.rs, params.rs, custom_pass.rs, wgsl/{effect_api,effect_entry}.wgsl
+      text/          fonts.rs, style.rs, layout.rs, layout_cache.rs
+purple-app/
+    Cargo.toml  build.rs (`threaded` cfg, present.wesl)  examples/ (incl. web/)  tests/
+    src/
+      lib.rs         re-exports purple-gfx's modules at the root, + prelude
+      __private.rs   (was macro_support.rs)
+      …              see §2
+purple-macros/
+    src/ lib.rs  paths.rs  application.rs  window.rs  shader_params.rs
+docs/
+```
+
+- Dependencies flow one way: `math, color → gpu → text → scene → render → canvas` (purple-gfx) `→` purple-app. purple-gfx doesn't depend on winit.
+- What purple-app needs from purple-gfx's internals (surface creation, `configure_surface`, `present`, `flush_then`, the WebGL canvas hand-off) is `#[doc(hidden)] pub`, marked "for purple-app's windows; not public API". Keep that list short.
+- `wgpu`, `crosslog`, the `default-font`/`wesl`/`image` features: owned by purple-gfx, re-exported or forwarded by purple-app. `threads` and `macros` (window macros) belong to purple-app; purple-gfx has its own `macros` for `#[derive(ShaderParams)]`.
+- No top-level `shaders/`: each shader file lives next to the code that includes it.
+- Examples and tests live in the crate they exercise: headless/canvas/text/effect/ShaderParams tests and `headless.rs` in purple-gfx; window examples, `smoke`, `resize`, `effects` (it opens a window) and `window_macro` in purple-app.
+
+### 2. purple-app's modules (was `window/`)
+
+```
+purple-app/src/
+  lib.rs        docs + re-exports
+  app.rs        Purple::run, AppContext, UserEvent
+  runner/       mod.rs, inline.rs, threaded.rs
+  window/       mod.rs (WindowId, WindowRef), config.rs, native.rs (OS window + surface),
+                state.rs (resize rules stay), present.rs + present.wesl, web.rs
+  events/       mod.rs (WindowEvents, was on.rs), listeners.rs, message.rs
+  input/        mod.rs (Input, ButtonState), types.rs (was event.rs), keys.rs, convert.rs
+  pacing.rs  shared.rs  state.rs (typed window state)
+```
+
+### 3. Hybrid `Scene` (purple-gfx; `purple_app::scene` too)
+
+A Scene has no size and no pixels. Coordinates are scene units (f64), and bounds come from content. Internally it is one arena (`Vec<Slot>` with generations; freed slots are reused), shared by retained and immediate nodes: an immediate layer is an ordinary group node, and its children are ordinary arena nodes.
+
+**Retained subtree** (UI library):
+```rust
+let ui = scene.retained(scene.root());
+let button = scene.add(ui, Shape::fill(rounded_rect(..), GREY)); // NodeId<Shape>, Copy
+scene[button].paint = BLUE.into();     // marks dirty → damage
+scene.remove(button);
+```
+- `NodeId<K>` = index + generation + kind tag. Indexing with a stale handle panics, and `get` returns `None`.
+- `IndexMut` marks the node dirty and propagates a "subtree changed" bit to the root. Kinds of change: `TRANSFORM`, `CONTENT`, `STRUCTURE`.
+
+**Immediate layer** (games):
+```rust
+let game = scene.immediate(scene.root());
+w.on.frame += |s, ctx| {
+    let mut g = ctx.scene.draw(s.game);                    // clears the layer's children
+    g.fill(&circle(s.pos.x, s.pos.y, 20.0), RED);
+    g.cached(&s.level, |g, level| draw_level(g, level));   // fn pointer: can't go stale
+    for e in &s.enemies { g.keyed(e.id, |g| draw_enemy(g, e)); }
+};
+```
+- `draw(layer)` frees the layer's previous children back to the arena, the builder appends new ones, and the layer is marked `STRUCTURE` dirty. There is no separate immediate storage or renderer path.
+- A layer that isn't drawn this frame keeps its children and caches untouched and reports no damage.
+- Within a build, anything not emitted is gone. **Cache eviction is per rebuild of that layer, not per frame:** when a `draw(layer)` builder finishes, that layer's `cached`/`keyed` entries not used in that build are dropped. Skipping a layer's `draw` for a frame (or many) never evicts its memos, so the next rebuild still hits.
+- Group identity = call site (`#[track_caller]`) + optional key.
+- Text layouts and flattened paths are cached by content hash in both modes.
+
+**Mixing:** both kinds are nodes in one tree (a retained HUD over an immediate world, or an immediate game view inside a UI). A group is a layer: transform, opacity, clip, blend, effects, cache, visible.
+
+**Hit testing:** `scene.hit(point)` walks front to back using cached bounds. Immediate layers use the last built frame.
+
+### 4. Damage tracking
+
+- `Region` = a few device-space rects, merged into their bounding box past ~16.
+- Retained nodes report old bounds ∪ new bounds for each change (adds, removes and effect margins included).
+- Both kinds go through the same dirty bits → region pass. A rebuilt immediate layer is `STRUCTURE` dirty; within it, keyed or cached groups compare a hash of their output and bounds with the layer's previous build (not "last frame") and only differing groups contribute damage. Unkeyed content in a rebuilt layer damages the whole layer. A layer that wasn't rebuilt contributes nothing.
+- `scene.invalidate(rect)` adds damage by hand. A change of view or canvas size damages everything.
+- `canvas.render(&scene) -> Region`. `scene.damage(view)` previews it, so the UI library can skip requesting a frame (`Redraw::OnDemand`).
+- **Partial redraw:** the Canvas keeps its pixels between renders. purple skips nodes outside the damage, clears the damaged rects and renders clipped to them. Effect layers re-run only when they intersect the damage.
+- The backbuffer is still copied to the surface in full every frame: swapchain images aren't preserved, and wgpu has no partial present.
+- Under `Redraw::Continuous` damage collection is skipped, so games pay nothing for it.
+
+### 5. Canvas
+
+- `Canvas { size, texture, view: Affine (scene units → pixels, includes DPI), clear }`. `render(&scene) -> Region`, `render_full`.
+- Its output is a `Texture`, which a Scene can show through an `Image` node.
+- A window owns `ctx.scene` + a backbuffer Canvas, and renders the scene after the `frame` listeners run.
+
+### 6. Layer shaders, and Scenes too big for a texture
+
+- A group with no effects, no cache and plain blend is flattened into its parent's encoding.
+- A group with effects becomes an offscreen pass: device bounds + effect margin, **clipped to viewport (∩ damage) + margin**, with a texture from `gpu/pool.rs`. Its effects ping-pong between pool textures, then it is composited back. Nested groups resolve inside-out.
+- Effects declare `Reach::Local(margin)` or `Reach::Global`. New built-in uniforms: `scale`, `layer_origin`.
+- **Too big:** because of viewport clipping, a layer is never bigger than canvas + margin.
+  - A canvas larger than `max_texture_dimension_2d` (or vello's u16 limit) is tiled, with overlap equal to the `Local` margins.
+  - A `Global` effect on a layer that can't fit renders at reduced resolution, with one warning.
+  - A cached layer caches at full bounds within a budget, otherwise viewport-clipped.
+
+### Implementation order
+
+1. ✅ Move files into the new layout with no behaviour change; tests stay green.
+2. Scene arena, node enum, retained API; flattening renderer via vello_gpu; Canvas renders Scenes; windows render `ctx.scene`.
+3. Immediate layers on the same arena: builder that replaces a group's children, call-site + key identity, `cached` fn-pointer memos with per-rebuild eviction, text/path caches.
+4. Damage: one dirty → region pass for both kinds, keyed/cached hash diffing against the previous build, partial redraw.
+5. Layer effects, texture pool, `Reach`.
+6. Tiling, the `Global` fallback, layer caching.
+7. Typed window state, macros, examples and docs (one game example using immediate layers, one UI example using retained + damage + `OnDemand`).
+
+### Verification
+
+- `nice cargo test -j 4 --workspace --exclude purple-web-example --all-features`: scene → pixels golden tests, plus damage tests:
+  - changing one retained node returns the expected region and leaves pixels outside it untouched
+  - an unchanged keyed group reports no damage
+  - an immediate layer that isn't drawn for N frames reports no damage, and its next rebuild hits every unchanged `cached`/`keyed` memo (no eviction across skipped frames)
+  - rebuilding an immediate layer reuses freed arena slots (arena size stays flat over many rebuilds)
+  - partial redraw matches a full redraw
+  - a layer larger than the max texture size, and a tiled export
+- `PURPLE_EXIT_AFTER_FRAMES=600 cargo run -p purple-app --example resize -- --auto` → 0 mismatched frames.
+- `cargo run -p purple-app --example smoke` all PASS; `cargo clippy -p purple-web-example --target wasm32-unknown-unknown` is clean.
+
+## Current state of the tree
+
+Step 1 is done. The tree builds; every test, clippy (native, `--no-default-features`, wasm), docs, `smoke` and the resize check pass. Nothing is committed yet (git still shows the old root files as deleted and the new folders as untracked).
+
+What step 1 did:
+- root virtual workspace `Cargo.toml`; crates `purple-gfx/`, `purple-app/`, `purple-macros/`
+- purple-gfx: `prim/` → `math/` (+ `size.rs`, was `dimensions.rs`) and `color/` (`color.rs`, `paint.rs`, `image_options.rs`); `canvas/texture.rs` → `gpu/texture.rs`; `gpu/context.rs` → `gpu/device.rs`; `shapes/` → `scene/shape.rs`; `prelude.rs` on its own
+- purple-app: `window/` split into `app.rs`, `runner/`, `window/` (+ `native.rs` out of `state.rs`), `events/` (+ `message.rs` out of `on.rs`), `input/` (`event.rs` → `types.rs`); `pacing.rs`, `shared.rs`, `vars.rs` at the root. Public types are re-exported at the crate root and in the prelude; the macros use root paths (`#purple::AppContext`, `#purple::WindowConfig`)
+- shaders next to their code: `purple-gfx/src/shader/wgsl/`, `purple-app/src/window/present.wesl`
+- macros resolve the crate path with `proc-macro-crate` (`purple-macros/src/paths.rs`); docs, examples, tests, CI and `.claude/launch.json` updated
+
+Bug found while verifying step 1 (it predates the rewrite): with windows on their own threads, exiting could hang. Every window thread dropped its surface at once, and wgpu's surface drop calls `vkDeviceWaitIdle`, which deadlocked in the NVIDIA driver on Wayland (about 1 run of `smoke` in 5–8). Fix: `Gpu::drop_surface` drops it under the submit lock, like `configure_surface` and `present`; `WindowState` holds its surface in `ManuallyDrop` and drops it that way. 25 runs under gdb, no hang. One of those runs had 1 mismatched resize frame out of 434 (the resize check itself: 0 of 617); watch for it.
+
+Threaded resizing (2026-12-03): the event loop's thread is now the **size authority**. `window/size.rs` holds each window's `WindowSize` record, written only there (on `Resized`, and after it applies a window setting itself: title, size, min size, fullscreen, decorations, resizable, via `size::apply_platform`). Windows read only the record, never `inner_size()`, which winit changes inside its own dispatch, so a window thread could see it change mid-frame. The main thread queues at most one `Resized`/`Redraw` per window (`Pending` in `runner/threaded.rs`), which removed a backlog that made a Wayland drag lag about 1 s and held up `Close`. `ctx.window_size()` is now the size the current callback was set up for. Both runners use the same record. Verified: XWayland `xdotool` storm, threaded at most 2 resizes per frame with 0 mismatched (before: 515 queued, 84 mismatched); exit about 0.1 s.
+
+No squashing (2026-12-03): right before acquiring a frame, `WindowState::present` fits the surface to the latest recorded size without resizing the canvas, and `present.wesl` draws the canvas 1:1 at the top-left with opaque black outside it (it used to clamp, smearing the edge pixels). So a frame drawn at a size that has since changed is cropped or bordered in black, never scaled by the compositor; the next frame resizes the canvas. `resized` fires when the canvas changes size.
+
+Superseded once synchronized resize landed (below): `present` now fits the surface to the canvas, so each frame is shown at the size it was drawn for and the window takes that size with it. The content always fills the window; at low frame rates the window lags the mouse by one frame's draw time instead of showing the previous frame's content with a black edge. `ctx.window_size()` is the size the canvas was fitted to (`frame_size`). The black-outside shader stays as a safety net.
+
+Synchronized resize (2026-12-03): the one-frame delay and the slight squash were caused by winit 0.30 and sctk, not purple. sctk acks each configure as soon as it arrives, and winit sets the window geometry and viewport right away, so the compositor shows an old-size frame for the new size, stretched. The workspace patches both crates (`purple-winit/`, see `purple-winit/PATCHES.md`, through `[patch.crates-io]`) so the ack, geometry, viewport and decorations are sent with the first buffer drawn at the new size. purple turns this on per window (`set_synchronized_resize`) and calls `pre_present_notify_for_size` in `present` (`window/native.rs`, `cfg(free_unix)`). Downstream crates get stock winit unless they copy the patch.
+
+Left as-is on purpose (no behaviour change in step 1), picked up later:
+- the type is still `Dimensions` (file is `size.rs`); `text/` isn't split into `style.rs`/`layout_cache.rs` yet (step 3); `gpu/pool.rs` and `bindings.rs` come with step 5
+- `app.rs` also holds the runner's shared state (`AppState`, `Command`, `Setting`); `window/mod.rs` holds `WindowSetup`/`WindowContext`; `vars.rs` stays until typed state (step 7)
+- purple-macros' files keep their names (`app.rs`, `params.rs`)

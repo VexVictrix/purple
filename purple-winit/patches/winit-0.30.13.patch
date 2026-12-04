@@ -1,0 +1,284 @@
+--- a/src/platform/wayland.rs
++++ b/src/platform/wayland.rs
+@@ -17,6 +17,7 @@
+ use std::ffi::c_void;
+ use std::ptr::NonNull;
+ 
++use crate::dpi::PhysicalSize;
+ use crate::event_loop::{ActiveEventLoop, EventLoop, EventLoopBuilder};
+ use crate::monitor::MonitorHandle;
+ use crate::window::{Window, WindowAttributes};
+@@ -81,6 +82,23 @@
+ pub trait WindowExtWayland {
+     /// Returns `xdg_toplevel` of the window or [`None`] if the window is X11 window.
+     fn xdg_toplevel(&self) -> Option<NonNull<c_void>>;
++
++    /// purple-winit: acknowledge each resize together with the first buffer drawn
++    /// at the new size, instead of as soon as the compositor proposes it. The
++    /// compositor then never shows a buffer at a size it wasn't drawn for, and
++    /// (with most compositors) paces an interactive resize to the app's frames.
++    ///
++    /// When on, call [`pre_present_notify_for_size`](Self::pre_present_notify_for_size)
++    /// before every present instead of [`Window::pre_present_notify`], or resizes are
++    /// never acknowledged. [`Window::inner_size`] and `Resized` still report a new size
++    /// right away. Off by default; does nothing on X11.
++    fn set_synchronized_resize(&self, synchronized: bool);
++
++    /// purple-winit: like [`Window::pre_present_notify`], for a buffer of `size`
++    /// physical pixels. If that is the window's current size, a pending resize is
++    /// acknowledged with it (see [`set_synchronized_resize`](Self::set_synchronized_resize)).
++    /// Call it right before presenting. On X11 it is `pre_present_notify`.
++    fn pre_present_notify_for_size(&self, size: PhysicalSize<u32>);
+ }
+ 
+ impl WindowExtWayland for Window {
+@@ -94,6 +112,30 @@
+             crate::platform_impl::Window::Wayland(window) => window.xdg_toplevel(),
+         }
+     }
++
++    #[inline]
++    fn set_synchronized_resize(&self, synchronized: bool) {
++        match &self.window {
++            #[cfg(x11_platform)]
++            crate::platform_impl::Window::X(_) => {},
++            #[cfg(wayland_platform)]
++            crate::platform_impl::Window::Wayland(window) => {
++                window.set_synchronized_resize(synchronized)
++            },
++        }
++    }
++
++    #[inline]
++    fn pre_present_notify_for_size(&self, size: PhysicalSize<u32>) {
++        match &self.window {
++            #[cfg(x11_platform)]
++            crate::platform_impl::Window::X(_) => self.pre_present_notify(),
++            #[cfg(wayland_platform)]
++            crate::platform_impl::Window::Wayland(window) => {
++                window.pre_present_notify_for_size(size)
++            },
++        }
++    }
+ }
+ 
+ /// Additional methods on [`WindowAttributes`] that are specific to Wayland.
+--- a/src/platform_impl/linux/wayland/state.rs
++++ b/src/platform_impl/linux/wayland/state.rs
+@@ -269,7 +269,7 @@
+         _: &QueueHandle<Self>,
+         window: &Window,
+         configure: WindowConfigure,
+-        _serial: u32,
++        serial: u32,
+     ) {
+         let window_id = super::make_wid(window.wl_surface());
+ 
+@@ -290,7 +290,7 @@
+             .expect("got configure for dead window.")
+             .lock()
+             .unwrap()
+-            .configure(configure, &self.shm, &self.subcompositor_state);
++            .configure(configure, serial, &self.shm, &self.subcompositor_state);
+ 
+         // NOTE: configure demands wl_surface::commit, however winit doesn't commit on behalf of the
+         // users, since it can break a lot of things, thus it'll ask users to redraw instead.
+--- a/src/platform_impl/linux/wayland/window/mod.rs
++++ b/src/platform_impl/linux/wayland/window/mod.rs
+@@ -235,6 +235,16 @@
+     pub(crate) fn xdg_toplevel(&self) -> Option<NonNull<c_void>> {
+         NonNull::new(self.window.xdg_toplevel().id().as_ptr().cast())
+     }
++
++    /// purple-winit: see `WindowExtWayland::set_synchronized_resize`.
++    pub(crate) fn set_synchronized_resize(&self, synchronized: bool) {
++        self.window_state.lock().unwrap().set_synchronized_resize(synchronized);
++    }
++
++    /// purple-winit: see `WindowExtWayland::pre_present_notify_for_size`.
++    pub(crate) fn pre_present_notify_for_size(&self, size: PhysicalSize<u32>) {
++        self.window_state.lock().unwrap().pre_present_notify_for_size(size);
++    }
+ }
+ 
+ impl Window {
+--- a/src/platform_impl/linux/wayland/window/state.rs
++++ b/src/platform_impl/linux/wayland/window/state.rs
+@@ -141,6 +141,14 @@
+     /// The state of the frame callback.
+     frame_callback_state: FrameCallbackState,
+ 
++    /// purple-winit: acknowledge resizes together with the buffer drawn for them
++    /// (see [`WindowState::set_synchronized_resize`]).
++    synchronized_resize: bool,
++    /// purple-winit: with synchronized resizing, the sizes not yet sent with a
++    /// buffer, oldest first, each with the serial of the configure that asked for
++    /// it (`None` for a resize the client made itself).
++    pending_sizes: Vec<(Option<u32>, LogicalSize<u32>)>,
++
+     viewport: Option<WpViewport>,
+     fractional_scale: Option<WpFractionalScaleV1>,
+     blur: Option<OrgKdeKwinBlur>,
+@@ -214,6 +222,8 @@
+             size: initial_size.to_logical(1.),
+             stateless_size: initial_size.to_logical(1.),
+             initial_size: Some(initial_size),
++            synchronized_resize: false,
++            pending_sizes: Vec::new(),
+             text_inputs: Vec::new(),
+             theme,
+             title: String::default(),
+@@ -264,6 +274,7 @@
+     pub fn configure(
+         &mut self,
+         configure: WindowConfigure,
++        serial: u32,
+         shm: &Shm,
+         subcompositor: &Option<Arc<SubcompositorState>>,
+     ) -> bool {
+@@ -394,12 +405,98 @@
+         // NOTE: Set the configure before doing a resize, since we query it during it.
+         self.last_configure = Some(configure);
+ 
+-        if state_change_requires_resize || new_size != self.inner_size() {
++        let resized = if state_change_requires_resize || new_size != self.inner_size() {
+             self.resize(new_size);
+             true
+         } else {
+             false
++        };
++        // purple-winit: with synchronized resizing, a configure is acknowledged with
++        // the first buffer of its size (`pre_present_notify_for_size`). It is
++        // acknowledged now when no size waits for a buffer, and so is the first
++        // configure, which must be acknowledged before any buffer is attached.
++        if self.synchronized_resize && old_state.is_some() && !self.pending_sizes.is_empty() {
++            // `resize` just queued this size without a serial: attach it there.
++            match self.pending_sizes.last_mut() {
++                Some((pending @ None, size)) if *size == self.size => *pending = Some(serial),
++                _ => self.pending_sizes.push((Some(serial), self.size)),
++            }
++            self.limit_pending_sizes();
++        } else {
++            self.window.xdg_surface().ack_configure(serial);
++            self.flush_pending_sizes();
++        }
++        resized
++    }
++
++    /// purple-winit: with synchronized resizing, a new size's configure
++    /// acknowledgement, window geometry, viewport and decorations are sent right
++    /// before a buffer of that size is committed, so the compositor never shows a
++    /// buffer at a size it doesn't belong to (stretched by the viewport, or late).
++    /// Off by default: then they are sent as soon as the size changes.
++    pub fn set_synchronized_resize(&mut self, synchronized: bool) {
++        self.synchronized_resize = synchronized;
++        if !synchronized {
++            self.flush_pending_sizes();
++        }
++    }
++
++    /// purple-winit: call right before committing a buffer of `size` (physical
++    /// pixels). Requests a frame callback like `pre_present_notify`. If `size` is
++    /// one of the sizes waiting for a buffer, acknowledges the newest configure
++    /// that asked for it, sends the window geometry, viewport and decorations for
++    /// it, and drops it and every older size. The window may already have a newer
++    /// size: during an interactive resize the compositor keeps sending sizes while
++    /// frames are drawn, so the buffer usually answers the previous one.
++    pub fn pre_present_notify_for_size(&mut self, size: PhysicalSize<u32>) {
++        self.request_frame_callback();
++        let scale = self.scale_factor;
++        let matches = |s: &LogicalSize<u32>| logical_to_physical_rounded(*s, scale) == size;
++        let Some(index) = self.pending_sizes.iter().rposition(|(_, s)| matches(s)) else {
++            return;
++        };
++        let serial = self.pending_sizes[..=index]
++            .iter()
++            .rev()
++            .filter(|(_, s)| matches(s))
++            .find_map(|(serial, _)| *serial);
++        let logical = self.pending_sizes[index].1;
++        self.pending_sizes.drain(..=index);
++        if let Some(serial) = serial {
++            self.window.xdg_surface().ack_configure(serial);
++        }
++        self.apply_surface_state(logical);
++        // purple-winit: draw the resized decorations now. Their subsurfaces are
++        // synchronized, so their buffers apply with the parent's next commit. Left
++        // to the event loop (`refresh_frame`), they would be drawn after this
++        // frame's commit and show up one frame late.
++        self.refresh_frame();
++    }
++
++    /// purple-winit: don't let sizes pile up while no buffers are drawn (a hidden
++    /// window, say): past a limit, forget the oldest. They are not sent at all: a
++    /// buffer is drawn for a recent size, and acknowledging a configure answers
++    /// every older one too. During a drag at a low frame rate the compositor can
++    /// send hundreds of sizes per frame, so the limit is generous (flushing here
++    /// instead would set the newest size's viewport for an older buffer).
++    fn limit_pending_sizes(&mut self) {
++        const LIMIT: usize = 1024;
++        if self.pending_sizes.len() > LIMIT {
++            self.pending_sizes.drain(..self.pending_sizes.len() - LIMIT);
++        }
++    }
++
++    /// purple-winit: acknowledge every waiting configure and send the surface state
++    /// for the current size.
++    fn flush_pending_sizes(&mut self) {
++        if self.pending_sizes.is_empty() {
++            return;
+         }
++        if let Some(serial) = self.pending_sizes.iter().rev().find_map(|(serial, _)| *serial) {
++            self.window.xdg_surface().ack_configure(serial);
++        }
++        self.pending_sizes.clear();
++        self.apply_surface_state(self.size);
+     }
+ 
+     /// Compute the bounds for the inner size of the surface.
+@@ -686,19 +783,32 @@
+             self.stateless_size = inner_size;
+         }
+ 
++        // purple-winit: with synchronized resizing the rest waits for a buffer of
++        // this size (`pre_present_notify_for_size`).
++        if self.synchronized_resize {
++            self.pending_sizes.push((None, inner_size));
++            self.limit_pending_sizes();
++        } else {
++            self.apply_surface_state(inner_size);
++        }
++    }
++
++    /// purple-winit: the part of a resize that must match the next committed buffer:
++    /// decorations, window geometry and viewport for `size`.
++    fn apply_surface_state(&mut self, size: LogicalSize<u32>) {
+         // Update the inner frame.
+         let ((x, y), outer_size) = if let Some(frame) = self.frame.as_mut() {
+             // Resize only visible frame.
+             if !frame.is_hidden() {
+                 frame.resize(
+-                    NonZeroU32::new(self.size.width).unwrap(),
+-                    NonZeroU32::new(self.size.height).unwrap(),
++                    NonZeroU32::new(size.width).unwrap(),
++                    NonZeroU32::new(size.height).unwrap(),
+                 );
+             }
+ 
+-            (frame.location(), frame.add_borders(self.size.width, self.size.height).into())
++            (frame.location(), frame.add_borders(size.width, size.height).into())
+         } else {
+-            ((0, 0), self.size)
++            ((0, 0), size)
+         };
+ 
+         // Reload the hint.
+@@ -715,7 +825,7 @@
+         // Update the target viewport, this is used if and only if fractional scaling is in use.
+         if let Some(viewport) = self.viewport.as_ref() {
+             // Set inner size without the borders.
+-            viewport.set_destination(self.size.width as _, self.size.height as _);
++            viewport.set_destination(size.width as _, size.height as _);
+         }
+     }
+ 

@@ -1,0 +1,45 @@
+[package]
+name = "purple-app"
+description = "purple's windows and app runner (winit), on native and the web. Re-exports purple-gfx."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = ["threads", "default-font", "macros"]
+# Run each window on its own thread (native only; ignored on the web).
+# Window initializers must then be `Send`.
+threads = []
+# Procedural macros: #[purple_app::window] and friends, plus #[derive(ShaderParams)].
+macros = ["dep:purple-macros", "purple-gfx/macros"]
+# Forwarded to purple-gfx.
+default-font = ["purple-gfx/default-font"]
+wesl = ["purple-gfx/wesl"]
+image = ["purple-gfx/image"]
+
+[dependencies]
+purple-gfx = { path = "../purple-gfx", version = "0.1.2", default-features = false }
+purple-macros = { path = "../purple-macros", version = "0.1.2", optional = true }
+crosslog = { git = "https://github.com/VexVictrix/crosslog.git" }
+wgpu = { version = "30.0.2", features = ["webgl"] }
+vello_gpu = "0.4.0"
+winit = "0.30"
+# Gamepads:
+# gilrs = "0.11"
+
+[build-dependencies]
+wesl = "0.6"
+
+[target.'cfg(not(all(target_family = "wasm", target_os = "unknown")))'.dependencies]
+pollster = "1.0"
+
+[target.'cfg(all(target_family = "wasm", target_os = "unknown"))'.dependencies]
+web-sys = { version = "0.3.107", features = ["console", "Document", "Element", "HtmlCanvasElement", "HtmlElement", "Node", "Window"] }
+# Re-exported for #[purple_app::main] on the web.
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4.80"
+web-time = "1.1.0"
+
+[[example]]
+name = "effects"
+required-features = ["wesl"]

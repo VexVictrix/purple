@@ -1,0 +1,40 @@
+[package]
+name = "purple-gfx"
+description = "purple's graphics: GPU, canvases, textures, shapes, text and effects. No windowing."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = ["default-font", "macros"]
+# #[derive(ShaderParams)].
+macros = ["dep:purple-macros"]
+# Bundle Inter Regular (OFL, ~300 KB) as the default font, so text looks
+# the same everywhere, including the web (which has no system fonts).
+default-font = []
+# purple's effect helpers as a WESL package (`import purple::effect::...`).
+wesl = ["dep:wesl"]
+# Decode PNG/JPEG/etc. into a PixelBuffer.
+image = ["dep:image"]
+
+[dependencies]
+crosslog = { git = "https://github.com/VexVictrix/crosslog.git" }
+wgpu = { version = "30.0.2", features = ["webgl"] }
+vello_gpu = "0.4.0"
+futures-channel = "0.3"
+thiserror = "2"
+purple-macros = { path = "../purple-macros", version = "0.1.2", optional = true }
+image = { version = "0.25", default-features = false, features = ["default-formats"], optional = true }
+parley = "0.13"
+glifo = "0.5.0"
+wesl = { version = "0.6", optional = true }
+
+[target.'cfg(not(all(target_family = "wasm", target_os = "unknown")))'.dependencies]
+pollster = "1.0"
+
+[target.'cfg(all(target_family = "wasm", target_os = "unknown"))'.dependencies]
+web-sys = { version = "0.3.107", features = ["Document", "Element", "HtmlCanvasElement", "HtmlElement", "Node", "Window"] }
+
+[[example]]
+name = "headless"
+required-features = ["image"]

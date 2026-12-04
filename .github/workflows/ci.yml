@@ -24,7 +24,7 @@ jobs:
       - run: cargo clippy --workspace --exclude purple-web-example --all-features --examples --tests -- -D warnings
       - run: cargo clippy -p purple-web-example --target wasm32-unknown-unknown -- -D warnings
       - name: Docs build without warnings
-        run: RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features
+        run: RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace --exclude purple-web-example --all-features
 
   test-cpu:
     name: Tests without a GPU
@@ -36,11 +36,12 @@ jobs:
       # The macros' rewrite rules.
       - run: cargo test -p purple-macros
       # Unit tests: pacing, input, event lists, vars, Shared, ...
-      - run: cargo test --all-features --lib
+      - run: cargo test --workspace --exclude purple-web-example --all-features --lib
       # ShaderParams layout on the CPU, and macro-written code type-checked
       # against the real API (no window opens).
-      - run: cargo test --all-features --test shader_params --test window_macro
-      - run: cargo test --all-features --doc
+      - run: cargo test -p purple-gfx --all-features --test shader_params
+      - run: cargo test -p purple-app --all-features --test window_macro
+      - run: cargo test --workspace --exclude purple-web-example --all-features --doc
 
   gpu-and-windows:
     name: GPU tests and window checks (software Vulkan, Xvfb)
@@ -57,8 +58,8 @@ jobs:
       - name: Install Mesa (lavapipe) and Xvfb
         run: sudo apt-get update && sudo apt-get install -y mesa-vulkan-drivers xvfb
       # Headless GPU tests: canvases, text, effects, resizing canvases.
-      - run: cargo test --all-features
+      - run: cargo test --workspace --exclude purple-web-example --all-features
       # The automated window checks (examples/smoke.rs): exit code 1 on failure.
-      - run: xvfb-run -a cargo run --example smoke
+      - run: xvfb-run -a cargo run -p purple-app --example smoke
       - name: Resize check (exit code 1 on a mismatched frame)
-        run: PURPLE_EXIT_AFTER_FRAMES=300 xvfb-run -a cargo run --example resize -- --auto
+        run: PURPLE_EXIT_AFTER_FRAMES=300 xvfb-run -a cargo run -p purple-app --example resize -- --auto

@@ -1,0 +1,26 @@
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -5,6 +5,9 @@
+ )]
+ #![forbid(unsafe_op_in_unsafe_fn)]
+ #![allow(clippy::new_without_default)]
++// purple-winit: upstream style lints that newer rustc flags; path dependencies
++// don't get Cargo's lint cap, so `-D warnings` would fail on them.
++#![allow(unused_parens, mismatched_lifetime_syntaxes)]
+ 
+ /// Re-exports of some crates, for convenience.
+ pub mod reexports {
+--- a/src/shell/xdg/window/inner.rs
++++ b/src/shell/xdg/window/inner.rs
+@@ -72,8 +72,9 @@
+         if let Some(window) = Window::from_xdg_surface(xdg_surface) {
+             match event {
+                 xdg_surface::Event::Configure { serial } => {
+-                    // Acknowledge the configure per protocol requirements.
+-                    xdg_surface.ack_configure(serial);
++                    // purple-winit: not acknowledged here. The handler gets the serial and
++                    // must call `xdg_surface.ack_configure(serial)` itself, so a resize can
++                    // be acknowledged together with the buffer drawn for it.
+ 
+                     let configure = { window.0.pending_configure.lock().unwrap().clone() };
+                     WindowHandler::configure(data, conn, qh, &window, configure, serial);
