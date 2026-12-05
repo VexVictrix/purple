@@ -54,7 +54,7 @@ impl Purple {
 		#[allow(unused_mut)]
 		let mut runner = Runner::new(
 			options,
-			Arc::new(AppShared::new(state)),
+			Arc::new(AppShared::new(state, crate::Messenger::new(event_loop.create_proxy()))),
 			Box::new(init),
 			event_loop.create_proxy(),
 		);
@@ -82,6 +82,8 @@ pub(crate) enum UserEvent {
 	/// A window thread sent the main thread a message.
 	#[cfg_attr(not(threaded), allow(dead_code))]
 	Wake,
+	/// A [`Messenger`](crate::Messenger) queued messages.
+	Outside,
 }
 
 /// The app's initializer (`Purple::run`'s argument).
@@ -116,14 +118,17 @@ pub(crate) struct AppShared<A> {
 	next_id: AtomicU64,
 	/// Windows that are open (including ones opened during this callback).
 	pub(crate) live: Mutex<HashSet<WindowId>>,
+	/// Messages from outside the callbacks.
+	pub(crate) messenger: crate::Messenger,
 }
 
 impl<A> AppShared<A> {
-	fn new(value: A) -> Self {
+	fn new(value: A, messenger: crate::Messenger) -> Self {
 		Self {
 			value,
 			next_id: AtomicU64::default(),
 			live: Mutex::default(),
+			messenger,
 		}
 	}
 
@@ -212,6 +217,12 @@ impl<A> AppContext<'_, A> {
 
 	pub fn gpu(&self) -> &Gpu {
 		&self.state.gpu
+	}
+
+	/// A handle for sending windows messages from other threads, or from
+	/// code that isn't a purple callback (see [`Messenger`](crate::Messenger)).
+	pub fn messenger(&self) -> crate::Messenger {
+		self.state.shared.messenger.clone()
 	}
 
 	/// Open a window now and run `init` to set it up. The window, its

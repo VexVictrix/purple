@@ -76,6 +76,13 @@ impl<A: AppData> ApplicationHandler<UserEvent> for Runner<A> {
 			UserEvent::GpuReady(gpu) => self.gpu_ready(event_loop, gpu),
 			// Only sent by window threads.
 			UserEvent::Wake => {}
+			UserEvent::Outside => {
+				let Some(state) = self.state.as_mut() else { return };
+				let messages = state.shared.messenger.take();
+				let commands = state.commands.get_mut();
+				commands.extend(messages.into_iter().map(|(id, payload)| Command::Send(id, payload)));
+				self.after_callback(event_loop);
+			}
 		}
 	}
 

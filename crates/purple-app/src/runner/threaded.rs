@@ -562,6 +562,11 @@ impl<A: AppData> ApplicationHandler<UserEvent> for Runner<A> {
 				self.drain(event_loop);
 				self.after_callback(event_loop);
 			}
+			UserEvent::Outside => {
+				for (id, payload) in self.shared.messenger.take() {
+					self.send(id, ToWindow::Message(payload));
+				}
+			}
 		}
 	}
 

@@ -68,6 +68,7 @@ pub use purple_gfx::{Error, Result, canvas, color, crosslog, gpu, math, scene, s
 mod app;
 pub mod events;
 pub mod input;
+mod messenger;
 mod pacing;
 mod runner;
 pub mod shared;
@@ -77,6 +78,7 @@ pub mod window;
 pub use app::{AppContext, AppData, MaybeSend, Purple};
 pub use events::{Event, IntoListen, Listen, MessageEvent, MessageListener, Subscription, WindowEvents};
 pub use input::{ButtonState, Input, Key, KeyEvent, LogicalKey, Modifiers, MouseButton, NamedKey, ScrollDelta};
+pub use messenger::Messenger;
 pub use pacing::Redraw;
 pub use shared::Shared;
 pub use window::{
@@ -103,9 +105,9 @@ pub use purple_macros::{ShaderParams, application, main, window};
 pub mod prelude {
 	pub use crate::{
 		Anchor, AppContext, AppData, ButtonState, Event, ExclusiveZone, Input, IntoListen, Key, KeyEvent, KeyboardMode,
-		LayerShell, Listen, LogicalKey, MaybeSend, MessageEvent, MessageListener, Modifiers, MouseButton, NamedKey,
-		Purple, Redraw, ScrollDelta, Shared, ShellLayer, Subscription, WindowConfig, WindowContext, WindowEvents,
-		WindowId, WindowRef, WindowSetup,
+		LayerShell, Listen, LogicalKey, MaybeSend, MessageEvent, MessageListener, Messenger, Modifiers, MouseButton,
+		NamedKey, Purple, Redraw, ScrollDelta, Shared, ShellLayer, Subscription, WindowConfig, WindowContext,
+		WindowEvents, WindowId, WindowRef, WindowSetup,
 	};
 	pub use purple_gfx::prelude::*;
 }

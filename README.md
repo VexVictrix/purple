@@ -33,7 +33,8 @@ browser.
   trait.
 - **Windows.** Any number of windows with no "main" one, each on its own thread
   (natively). Every window has its own state, and the app can own a value
-  shared by all windows.
+  shared by all windows. Other threads send windows messages through a
+  `Messenger` (`app.messenger()`), which wakes them up.
 - **Layer surfaces.** On Wayland a window can be a panel, dock, wallpaper,
   launcher or overlay instead (`WindowConfig::with_layer_shell`), anchored to
   monitor edges and reserving screen space. Needs a compositor with the layer
